@@ -12,14 +12,21 @@
 //! * [`plugin`], [`entry`]: the binding to CLAP (clack).
 
 pub mod blocks;
+pub mod entry;
 pub mod events;
 pub mod instance;
 pub mod outevents;
 pub mod params;
+pub mod plugin;
 pub mod process;
+pub mod program;
 pub mod status;
 
 /// The `IoBlock` layout version this crate was written against.
+pub use clack_plugin;
+pub use entry::{BINDINGS_MARKER, ClapEntry, LoadedPack};
+pub use plugin::{ColibriPlugin, ObjectSource};
+
 pub const EXPECTED_IOBLOCK_ABI: u32 = 7;
 
 #[cfg(test)]

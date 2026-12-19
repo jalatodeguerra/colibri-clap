@@ -111,6 +111,7 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
+ "clap-sys",
  "colibri-clap-native",
  "colibri-pack",
  "colibri-rt-abi",

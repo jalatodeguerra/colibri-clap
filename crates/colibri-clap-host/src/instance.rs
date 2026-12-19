@@ -285,28 +285,28 @@ pub const SHIM_END_GESTURE: &str = "clap_native.AudioIO.end_gesture";
 /// The shim of a host function by its name, as `RtTableBuilder::with_object_shims` and
 /// `Vm::activate_object_with_shims` ask for it.
 pub fn shim_of(name: &str) -> Option<RtShim> {
-    type I1 = unsafe extern "C" fn(*mut IoBlock, i64);
-    type IF = unsafe extern "C" fn(*mut IoBlock, i64, f64);
-    type IFI = unsafe extern "C" fn(*mut IoBlock, i64, f64, i64);
+    type OneInt = unsafe extern "C" fn(*mut IoBlock, i64);
+    type IntFloat = unsafe extern "C" fn(*mut IoBlock, i64, f64);
+    type IntFloatInt = unsafe extern "C" fn(*mut IoBlock, i64, f64, i64);
     use ShimTy::{Float, Int, Unit};
     Some(match name {
         SHIM_SET_PARAM => RtShim {
-            ptr: shim_set_param as IF as *const (),
+            ptr: shim_set_param as IntFloat as *const (),
             params: &[Int, Float],
             ret: Unit,
         },
         SHIM_SET_PARAM_AT => RtShim {
-            ptr: shim_set_param_at as IFI as *const (),
+            ptr: shim_set_param_at as IntFloatInt as *const (),
             params: &[Int, Float, Int],
             ret: Unit,
         },
         SHIM_BEGIN_GESTURE => RtShim {
-            ptr: shim_begin_gesture as I1 as *const (),
+            ptr: shim_begin_gesture as OneInt as *const (),
             params: &[Int],
             ret: Unit,
         },
         SHIM_END_GESTURE => RtShim {
-            ptr: shim_end_gesture as I1 as *const (),
+            ptr: shim_end_gesture as OneInt as *const (),
             params: &[Int],
             ret: Unit,
         },
