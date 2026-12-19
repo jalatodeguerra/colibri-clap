@@ -716,7 +716,9 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
         if !self.inst.is_faulted()
             && let Some(a) = &self.activation
         {
-            a.latch_slots();
+            // SAFETY: this is the audio side of the activation (the host's `process` call), and
+            // no compiled code runs on the graph now: it runs only inside `process_block` below.
+            unsafe { a.latch_slots() };
         }
         let result = self.inst.process_block(&block, &mut side);
         let status = self.finish(result);
