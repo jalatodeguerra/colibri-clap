@@ -7,7 +7,7 @@
 
 use colibri_rt_abi::{FAULT_SHIM_PANIC, Fault, TransportBlock};
 
-use crate::blocks::plan_part;
+use crate::blocks::{cut_at_params, plan_part};
 use crate::events::{Norm, PARAM};
 use crate::instance::{EVENT_CAP, Instance, MAX_CHANNELS, Transport};
 use crate::outevents::{KIND_BEGIN, KIND_END, KIND_VALUE};
@@ -132,6 +132,7 @@ impl Instance {
             *last = e.time;
             self.window.push(e);
             self.window_times.push(e.time);
+            self.window_param.push(e.kind == PARAM);
         }
     }
 
@@ -168,6 +169,7 @@ impl Instance {
         let frames = block.frames;
         self.window.clear();
         self.window_times.clear();
+        self.window_param.clear();
         let (mut cursor, mut last, mut start) = (0u32, 0u32, 0u32);
         let mut combined: Option<Status> = None;
         self.io.in_channels = block.inputs.len() as u32;
@@ -177,6 +179,16 @@ impl Instance {
         loop {
             self.fill_window(&*host, &mut cursor, frames, &mut last);
             let part = plan_part(&self.window_times, EVENT_CAP, start, frames);
+            // `split_blocks_at_params`: the part may end sooner, at a parameter event. The
+            // values at its start are stored below, as for any part.
+            let part = cut_at_params(
+                part,
+                &self.window_times,
+                &self.window_param,
+                start,
+                frames,
+                self.min_chunk,
+            );
             self.point_part(block, start);
             self.events.fill(&self.window[..part.take], start);
             self.io.frames = part.end - start;
@@ -231,6 +243,7 @@ impl Instance {
             }
             self.window.drain(..part.take);
             self.window_times.drain(..part.take);
+            self.window_param.drain(..part.take);
             start = part.end;
             if self.window.is_empty() && cursor >= host.event_count() && start >= frames {
                 break;
@@ -512,7 +525,11 @@ mod tests {
         script: Box<Script>,
     }
 
-    fn rig(mut script: Script, params: usize) -> Rig {
+    fn rig(script: Script, params: usize) -> Rig {
+        rig_split(script, params, 0)
+    }
+
+    fn rig_split(mut script: Script, params: usize, min_chunk: u32) -> Rig {
         let values = ParamValues::new(params);
         script.params = Some(values.clone());
         let script = Box::new(script);
@@ -523,7 +540,7 @@ mod tests {
             root: &*script as *const Script as usize,
         };
         let rt = RtTableBuilder::new().finish();
-        let inst = Instance::new(entries, rt, Vec::new(), values, 48_000.0);
+        let inst = Instance::new(entries, rt, Vec::new(), values, 48_000.0, min_chunk);
         Rig { inst, script }
     }
 
@@ -966,5 +983,145 @@ mod tests {
             Some(0.9),
             "the last of the host's values"
         );
+    }
+
+    // ---- split_blocks_at_params ----
+
+    #[test]
+    fn with_the_option_on_a_parameter_event_cuts_the_block_and_the_part_reads_its_start_value() {
+        let mut r = rig_split(Script::default(), 1, 32);
+        let mut h = lists(vec![param(100, 0, 0.75)]);
+        let (res, input, out) = run(&mut r, 256, &mut h);
+        assert_eq!(res, BlockResult::Done(Status::Continue));
+        let calls = r.script.calls.borrow().clone();
+        // (frames, events, first event time, params[0] as read)
+        assert_eq!(calls, vec![(100, 0, u32::MAX, 0.0), (156, 1, 0, 0.75)]);
+        assert_eq!(out.len(), input.len());
+        assert_eq!(r.inst.params.get(0), Some(0.75));
+    }
+
+    #[test]
+    fn with_the_option_off_the_same_block_is_one_call_that_reads_the_old_value() {
+        let mut r = rig_split(Script::default(), 1, 0);
+        let mut h = lists(vec![param(100, 0, 0.75)]);
+        run(&mut r, 256, &mut h);
+        let calls = r.script.calls.borrow().clone();
+        assert_eq!(calls, vec![(256, 1, 100, 0.0)]);
+    }
+
+    #[test]
+    fn events_at_frame_zero_and_near_the_ends_are_not_cuts() {
+        let mut r = rig_split(Script::default(), 1, 32);
+        let mut h = lists(vec![param(0, 0, 0.5), param(10, 0, 0.6), param(250, 0, 0.9)]);
+        run(&mut r, 256, &mut h);
+        let calls = r.script.calls.borrow().clone();
+        assert_eq!(calls, vec![(256, 3, 0, 0.5)]);
+        assert_eq!(r.inst.params.get(0), Some(0.9));
+    }
+
+    #[test]
+    fn dense_events_are_covered_by_parts_of_at_least_min_chunk_and_each_reads_the_latest_value() {
+        // an event every 8 frames, each a new value (frame/1000)
+        let events: Vec<Norm> = (1..=30u32)
+            .map(|i| param(i * 8, 0, f64::from(i * 8) / 1000.0))
+            .collect();
+        let mut r = rig_split(Script::default(), 1, 32);
+        let mut h = lists(events);
+        run(&mut r, 256, &mut h);
+        let calls = r.script.calls.borrow().clone();
+        assert!(calls.len() > 3 && calls.len() < 9, "{calls:?}");
+        let mut start = 0u32;
+        for (frames, _, _, read) in &calls {
+            assert!(*frames >= 32, "a part of {frames} frames");
+            // the value read is the latest event at or before the part's start
+            let want = if start == 0 {
+                0.0
+            } else {
+                f64::from(start) / 1000.0
+            };
+            assert_eq!(*read, want, "start {start}");
+            start += frames;
+        }
+        assert_eq!(start, 256);
+    }
+
+    #[test]
+    fn an_event_inside_a_part_sets_the_value_the_next_part_reads() {
+        // 40 and 50 are 8 and 10 frames after 32 ... the cut falls at 40 (the first event 32
+        // frames in), the event at 50 is inside the second part
+        let mut r = rig_split(Script::default(), 1, 32);
+        let mut h = lists(vec![param(40, 0, 0.1), param(50, 0, 0.2), param(120, 0, 0.3)]);
+        run(&mut r, 256, &mut h);
+        let calls = r.script.calls.borrow().clone();
+        assert_eq!(
+            calls.iter().map(|c| (c.0, c.3)).collect::<Vec<_>>(),
+            vec![(40, 0.0), (80, 0.1), (136, 0.3)]
+        );
+        assert_eq!(r.inst.params.get(0), Some(0.3));
+    }
+
+    #[test]
+    fn parts_after_the_cut_keep_the_transport_and_the_output_frames_of_their_offset() {
+        let mut r = rig_split(
+            Script {
+                out: vec![(1, 0, 0.5, 3)],
+                gain: 1.0,
+                ..Script::default()
+            },
+            1,
+            32,
+        );
+        let mut h = lists(vec![param(100, 0, 0.75)]);
+        let (_, input, out) = run(&mut r, 256, &mut h);
+        // the value of each part's call lands at its frame + the part's offset
+        let frames: Vec<u32> = h
+            .out
+            .iter()
+            .map(|e| match e {
+                HostOut::Value { time, .. } => *time,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(frames, vec![3, 103]);
+        assert_eq!(out, input, "every frame processed once, in order");
+    }
+
+    #[test]
+    fn the_cut_and_the_event_overflow_split_work_together() {
+        // 1500 notes, three a frame from frame 0 to 499, and one parameter event at frame 300
+        let mut events: Vec<Norm> = (0..1500u32).map(|i| note(i / 3)).collect();
+        events.insert(900, param(300, 0, 0.8));
+        let mut h = lists(events);
+        let mut r = rig_split(Script::default(), 1, 32);
+        let (res, input, out) = run(&mut r, 600, &mut h);
+        assert_eq!(res, BlockResult::Done(Status::Continue));
+        let calls = r.script.calls.borrow().clone();
+        assert_eq!(
+            calls.iter().map(|c| c.1).sum::<u32>(),
+            1501,
+            "every event once"
+        );
+        assert_eq!(
+            calls.iter().map(|c| c.0).sum::<u32>(),
+            600,
+            "every frame once"
+        );
+        assert!(calls.iter().all(|c| c.1 <= 1024));
+        // the part that starts at 300 reads the new value, and the ones before it the old
+        let mut start = 0;
+        let mut saw_new = false;
+        for (frames, _, _, read) in &calls {
+            if *frames > 0 || start > 0 {
+                if start >= 300 {
+                    assert_eq!(*read, 0.8, "start {start}");
+                    saw_new = true;
+                } else {
+                    assert_eq!(*read, 0.0, "start {start}");
+                }
+            }
+            start += frames;
+        }
+        assert!(saw_new);
+        assert_eq!(out.len(), input.len());
     }
 }

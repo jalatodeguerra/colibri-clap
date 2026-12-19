@@ -89,6 +89,9 @@ pub const CONTINUE_IF_NOT_QUIET = 1
 pub const TAIL = 2
 pub const SLEEP = 3
 
+// `Plugin.split_blocks_at_params`: the shortest part, when it is turned on without a choice
+pub const DEFAULT_MIN_CHUNK = 32
+
 // `ParamInfo.flags`
 pub const AUTOMATABLE = 1
 pub const STEPPED = 2
@@ -130,6 +133,13 @@ pub interface Plugin {
     fn latency(self) -> int => 0
     /// Frames of tail after the input stops.
     fn tail(self) -> int => 0
+    /// Sample-accurate parameters by splitting: 0 (the default) is off; a number of frames
+    /// asks the host layer to call `process` for several parts of a block, cut at parameter
+    /// events, none shorter than that many frames (`clap.DEFAULT_MIN_CHUNK` is 32), and to
+    /// store each part's start value into `ParamValues` before its call. A call costs
+    /// something, hence the option is off by default. The `PARAM` events of a part are still
+    /// in its `Events`, at their frames.
+    fn split_blocks_at_params(self) -> int => 0
     fn ports(self) -> Ports => Ports { sidechain: false, notes: false }
     /// The saved state. The default stores the parameter values.
     fn save(self, p: ParamReader) -> Bytes => native.state_from_params(p)
@@ -224,6 +234,8 @@ pub fn host_tail() -> int => current().plugin.tail()
 pub fn host_sidechain() -> bool => current().plugin.ports().sidechain
 
 pub fn host_notes() -> bool => current().plugin.ports().notes
+
+pub fn host_split_blocks_at_params() -> int => current().plugin.split_blocks_at_params()
 
 pub fn host_save(p: ParamReader) -> Bytes => current().plugin.save(p)
 

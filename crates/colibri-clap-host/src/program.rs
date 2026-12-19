@@ -50,6 +50,7 @@ struct Fns {
     tail: Fn<(), i64>,
     sidechain: Fn<(), bool>,
     notes: Fn<(), bool>,
+    split: Fn<(), i64>,
     save: Fn<(Handle<ParamReader>,), Bytes>,
     load: Fn<(Bytes, Handle<ParamWriter>), Result<(), String>>,
     make: Fn<MakeArgs, ()>,
@@ -67,6 +68,8 @@ pub struct Program {
     pub params: ParamValues,
     pub sidechain: bool,
     pub notes: bool,
+    /// `Plugin.split_blocks_at_params`: 0 is off.
+    pub min_chunk: u32,
 }
 
 fn err(what: &str, e: impl std::fmt::Display) -> String {
@@ -122,6 +125,7 @@ impl Program {
             tail: f!("host_tail"),
             sidechain: f!("host_sidechain"),
             notes: f!("host_notes"),
+            split: f!("host_split_blocks_at_params"),
             save: f!("host_save"),
             load: f!("host_load"),
             make: f!("host_make"),
@@ -137,6 +141,8 @@ impl Program {
         let link = vm.insert(link);
         let sidechain = f.sidechain.call(&mut vm, ()).map_err(call)?;
         let notes = f.notes.call(&mut vm, ()).map_err(call)?;
+        let split = f.split.call(&mut vm, ()).map_err(call)?;
+        let min_chunk = u32::try_from(split.max(0)).unwrap_or(u32::MAX);
         let mut program = Program {
             vm,
             f,
@@ -148,6 +154,7 @@ impl Program {
             params,
             sidechain,
             notes,
+            min_chunk,
         };
         let l = program.link;
         program
@@ -262,7 +269,13 @@ impl Program {
             .vm
             .activate_object_with_shims(root, view.as_bytes(), &id, &|n| shim_of(n))
             .map_err(|e| format!("the processor cannot be handed to compiled code: {e}"))?;
-        let built = build_instance(&view, &activation, self.params.clone(), cfg.sample_rate);
+        let built = build_instance(
+            &view,
+            &activation,
+            self.params.clone(),
+            cfg.sample_rate,
+            self.min_chunk,
+        );
         match built {
             Ok(instance) => Ok((instance, activation)),
             Err(message) => {
@@ -294,6 +307,7 @@ fn build_instance(
     activation: &Activation,
     params: ParamValues,
     sample_rate: f64,
+    min_chunk: u32,
 ) -> Result<Box<Instance>, String> {
     let root = activation
         .root_addr()
@@ -334,7 +348,14 @@ fn build_instance(
         root,
     };
     let consts = activation.const_entries().to_vec();
-    Ok(Instance::new(entries, rt, consts, params, sample_rate))
+    Ok(Instance::new(
+        entries,
+        rt,
+        consts,
+        params,
+        sample_rate,
+        min_chunk,
+    ))
 }
 
 /// A fault as a line for the log: the code, the function and the line, and what the code adds.
