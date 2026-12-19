@@ -1,0 +1,277 @@
+// CLAP audio plugins in Colibri (colibri-clap).
+//
+//     import clap
+//
+//     class Gain {}
+//     impl clap.Plugin for Gain { ... }          // main thread: description, parameters, state
+//     class GainProc { ... }
+//     impl clap.Processor for GainProc {         // audio thread: `@realtime` code, compiled ahead of time
+//         @realtime
+//         fn process(self, io: clap.AudioIO, ev: clap.Events) -> int { ... }
+//     }
+//     fn main() { clap.export(Gain {}, new_proc) }
+//
+// `colibri-clap build` turns such a package into a `.clap` file. The host classes (`AudioIO`,
+// `Events`, `Link`, `ParamReader`, `ParamWriter`) are in `native/`; the parameter table is the
+// core `ParamValues`, which needs no import. There is no `Transport` class: its accessors are
+// methods of `AudioIO` (a compiled `io` value cannot be stored, so `io.transport()` could not
+// hand out an object).
+import clap_native as native
+
+// ---- the host classes ----
+
+/// The audio, the transport and the parameter output of one call of `process`. In `@realtime`
+/// code it is the host's block of this call: it cannot be stored.
+pub type AudioIO = native.AudioIO
+/// The events of one call of `process`, in time order.
+pub type Events = native.Events
+/// The instance's channels between the main-thread code and the audio code (atomic cells, the
+/// parameter values, the log). Main thread only; the processor cannot store it.
+pub type Link = native.Link
+/// The parameter values `Plugin.save` reads.
+pub type ParamReader = native.ParamReader
+/// The parameter values `Plugin.load` writes.
+pub type ParamWriter = native.ParamWriter
+
+// ---- descriptions ----
+
+/// What a host shows of a plugin and uses to tell it from others.
+pub struct Descriptor {
+    pub id: str
+    pub name: str
+    pub vendor: str
+    pub url: str = ""
+    pub version: str = "0.1.0"
+    pub description: str = ""
+    pub features: List[str]
+}
+
+/// One parameter. `id` is its index in `Plugin.params()` (0 to n-1, in list order: a gap or a
+/// repeat is an error when the plugin is created); `clap_id` is the number the host sees (-1: the
+/// same as `id`). `process` and `Events` use the index. Values are in the parameter's own unit
+/// (a gain in dB is -60.0 to 12.0), not 0 to 1.
+pub struct ParamInfo {
+    pub id: int
+    pub name: str
+    pub module: str = ""
+    pub min: float
+    pub max: float
+    pub default: float
+    pub flags: int = 0
+    pub clap_id: int = -1
+}
+
+/// What `activate` tells the processor's constructor.
+pub struct ActivateConfig {
+    pub sample_rate: float
+    pub min_frames: int
+    pub max_frames: int
+    pub in_channels: int
+    pub out_channels: int
+}
+
+/// The audio ports a plugin declares: always one main input and one main output of the same
+/// width (the host decides the width, 1 to 64 channels), and optionally a sidechain input.
+pub struct Ports {
+    pub sidechain: bool
+}
+
+// ---- constants ----
+
+// What `process` returns (CLAP statuses; the parts of a block combine as the highest of
+// CONTINUE, CONTINUE_IF_NOT_QUIET, TAIL, SLEEP; any other value is a fault).
+pub const CONTINUE = 0
+pub const CONTINUE_IF_NOT_QUIET = 1
+pub const TAIL = 2
+pub const SLEEP = 3
+
+// `ParamInfo.flags`
+pub const AUTOMATABLE = 1
+pub const STEPPED = 2
+pub const HIDDEN = 4
+pub const READONLY = 8
+
+// `Events.kind(i)`
+pub const NOTE_ON = 1
+pub const NOTE_OFF = 2
+pub const PARAM = 3
+pub const CC = 4
+pub const BEND = 5
+pub const PRESSURE = 6
+
+// `AudioIO.transport_flags()`
+pub const TRANSPORT_PLAYING = 1
+pub const TRANSPORT_TEMPO = 2
+pub const TRANSPORT_BEAT_POSITION = 4
+pub const TRANSPORT_BAR_START = 8
+pub const TRANSPORT_SIGNATURE = 16
+pub const TRANSPORT_RECORDING = 32
+
+// ---- the plugin ----
+
+/// The main-thread half of a plugin: its description, parameters, text and state. Everything in
+/// it may use all of Colibri; none of it runs on the audio thread.
+pub interface Plugin {
+    fn descriptor(self) -> Descriptor
+    fn params(self) -> List[ParamInfo]
+    /// How a parameter value is shown (a host calls this for its own displays).
+    fn param_text(self, id: int, value: float) -> str => "{value}"
+    /// The value a text means, or `none` when it means none.
+    fn text_to_param(self, id: int, text: str) -> float? => none
+    /// Runs when the instance is created: set up `Link` cells, start timers.
+    fn on_main(self, link: Link) {}
+    /// Runs on the main thread's timer when the plugin asks for one.
+    fn tick(self) {}
+    /// Frames of latency; a change must be followed by `link.request_restart()`.
+    fn latency(self) -> int => 0
+    /// Frames of tail after the input stops.
+    fn tail(self) -> int => 0
+    fn ports(self) -> Ports => Ports { sidechain: false }
+    /// The saved state. The default stores the parameter values.
+    fn save(self, p: ParamReader) -> Bytes => native.state_from_params(p)
+    /// Restores a saved state. The default restores the parameter values.
+    fn load(self, data: Bytes, w: ParamWriter) -> Result[()] => native.state_to_params(data, w)
+}
+
+/// The audio half: the object `make` builds at activation, whose `process` the host calls for
+/// every block. Everything it reaches must be `@realtime` and its fields numbers, `bool`s,
+/// `Buffer`s, lists of numbers, other such objects and the `Atomic`/`ParamValues` handles of the
+/// `Link`.
+pub interface Processor {
+    /// Processes one block (or a part of one: `io.frames()` may be 0, an event-only part, and
+    /// the events then still have to be consumed). Returns `CONTINUE` and the other statuses.
+    @realtime
+    fn process(self, io: AudioIO, ev: Events) -> int
+    /// Called on a host reset and before the first block.
+    @realtime
+    fn reset(self) {}
+}
+
+/// What `export` keeps: the plugin and its processor constructor.
+class Registry {
+    plugin: Plugin
+    make: fn(ActivateConfig, Link) -> Processor
+}
+
+let mut registry: Registry? = none
+
+/// Registers the plugin: call it from `main`. `make` builds the processor at activation (on the
+/// main thread, in the same Vm; it may read anything and copies what the processor needs).
+pub fn export(plugin: Plugin, make: fn(ActivateConfig, Link) -> Processor) {
+    registry = some(Registry { plugin: plugin, make: make })
+}
+
+fn current() -> Registry {
+    return registry.expect("the program did not call clap.export in main")
+}
+
+// ---- what the host layer calls (main thread; flat values, so Rust reads them without types) ----
+
+/// `[id, name, vendor, url, version, description, features...]`
+pub fn host_descriptor() -> List[str] {
+    let d = current().plugin.descriptor()
+    let out = [d.id, d.name, d.vendor, d.url, d.version, d.description]
+    for f in d.features {
+        out.push(f)
+    }
+    return out
+}
+
+/// Six numbers for each parameter: id, min, max, default, flags, clap_id.
+pub fn host_param_numbers() -> List[float] {
+    let out: List[float] = []
+    for p in current().plugin.params() {
+        out.push(float(p.id))
+        out.push(p.min)
+        out.push(p.max)
+        out.push(p.default)
+        out.push(float(p.flags))
+        out.push(float(p.clap_id))
+    }
+    return out
+}
+
+/// Two texts for each parameter: name, module.
+pub fn host_param_names() -> List[str] {
+    let out: List[str] = []
+    for p in current().plugin.params() {
+        out.push(p.name)
+        out.push(p.module)
+    }
+    return out
+}
+
+pub fn host_param_text(id: int, value: float) -> str => current().plugin.param_text(id, value)
+
+pub fn host_text_to_param(id: int, text: str) -> float? => current().plugin.text_to_param(id, text)
+
+pub fn host_on_main(link: Link) {
+    current().plugin.on_main(link)
+}
+
+pub fn host_tick() {
+    current().plugin.tick()
+}
+
+pub fn host_latency() -> int => current().plugin.latency()
+
+pub fn host_tail() -> int => current().plugin.tail()
+
+pub fn host_sidechain() -> bool => current().plugin.ports().sidechain
+
+pub fn host_save(p: ParamReader) -> Bytes => current().plugin.save(p)
+
+pub fn host_load(data: Bytes, w: ParamWriter) -> Result[()] => current().plugin.load(data, w)
+
+/// Builds the processor for an activation (the host drops its own references afterwards).
+pub fn host_make(
+    sample_rate: float,
+    min_frames: int,
+    max_frames: int,
+    in_channels: int,
+    out_channels: int,
+    link: Link,
+) -> Processor {
+    let cfg = ActivateConfig {
+        sample_rate: sample_rate,
+        min_frames: min_frames,
+        max_frames: max_frames,
+        in_channels: in_channels,
+        out_channels: out_channels,
+    }
+    return current().make(cfg, link)
+}
+
+// ---- for tests (`colibri test`, the interpreter) ----
+
+/// A block of `frames` zeroed frames with the given channels, no sidechain.
+pub fn test_io(frames: int, in_channels: int, out_channels: int) -> AudioIO {
+    return native.AudioIO.make(frames, in_channels, out_channels, 0)
+}
+
+/// As `test_io`, with `side_channels` sidechain channels.
+pub fn test_io_side(frames: int, in_channels: int, out_channels: int, side_channels: int) -> AudioIO {
+    return native.AudioIO.make(frames, in_channels, out_channels, side_channels)
+}
+
+/// An empty list of events; add to it with `ev.test_push(kind, time, id, chan, value)`.
+pub fn test_events() -> Events => native.Events.make()
+
+/// A link with `n` parameters, all 0.0.
+pub fn test_link(n: int) -> Link => native.test_link(n)
+
+/// A configuration for a processor's constructor.
+pub fn test_config(sample_rate: float) -> ActivateConfig {
+    return ActivateConfig {
+        sample_rate: sample_rate,
+        min_frames: 1,
+        max_frames: 4096,
+        in_channels: 2,
+        out_channels: 2,
+    }
+}
+
+/// The reader and writer over a link's parameters.
+pub fn reader_of(link: Link) -> ParamReader => native.reader_of(link)
+
+pub fn writer_of(link: Link) -> ParamWriter => native.writer_of(link)

@@ -1,0 +1,5 @@
+[package]
+name = "clap"
+
+[rust-dependencies]
+clap_native = { path = "native/" }

@@ -1,0 +1,15 @@
+[package]
+name = "colibri-clap-native"
+description = "Rust side of the clap package: the host classes of a CLAP plugin written in Colibri (AudioIO, Events, Link, ParamReader, ParamWriter) and the state format"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# A binding crate names `colibri-runtime = "0.1"`; the workspace of colibri-clap (and the project
+# runner `colibri bindings` builds) patches that name to the Colibri this repository is pinned to.
+[dependencies]
+colibri-runtime = { version = "0.1", default-features = false }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

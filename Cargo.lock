@@ -3,6 +3,50 @@
 version = 4
 
 [[package]]
+name = "ariadne"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8454c8a44ce2cb9cc7e7fae67fc6128465b343b92c6631e94beca3c8d1524ea5"
+dependencies = [
+ "unicode-width",
+ "yansi",
+]
+
+[[package]]
+name = "autocfg"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
+
+[[package]]
+name = "cfg-if"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "colibri-bind"
+version = "0.1.0"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "colibri-check"
+version = "0.1.0"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
+dependencies = [
+ "colibri-syntax",
+]
+
+[[package]]
+name = "colibri-clap"
+version = "0.1.0"
+
+[[package]]
 name = "colibri-clap-host"
 version = "0.1.0"
 dependencies = [
@@ -10,15 +54,239 @@ dependencies = [
 ]
 
 [[package]]
+name = "colibri-clap-native"
+version = "0.1.0"
+dependencies = [
+ "colibri-runtime",
+]
+
+[[package]]
+name = "colibri-core"
+version = "0.1.0"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
+dependencies = [
+ "colibri-check",
+ "colibri-syntax",
+ "libm",
+ "memchr",
+ "smallvec",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "colibri-rt-abi"
 version = "0.1.0"
-source = "git+https://github.com/jalatodeguerra/Colibri?rev=389ed1d5b5238f1c502b968d16c778ca691f7dcc#389ed1d5b5238f1c502b968d16c778ca691f7dcc"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
 dependencies = [
  "libm",
 ]
+
+[[package]]
+name = "colibri-runtime"
+version = "0.1.0"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
+dependencies = [
+ "ariadne",
+ "colibri-bind",
+ "colibri-check",
+ "colibri-core",
+ "colibri-syntax",
+ "colibri-vm",
+]
+
+[[package]]
+name = "colibri-syntax"
+version = "0.1.0"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
+
+[[package]]
+name = "colibri-vm"
+version = "0.1.0"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
+dependencies = [
+ "colibri-check",
+ "colibri-core",
+ "colibri-syntax",
+ "corosensei",
+ "libc",
+]
+
+[[package]]
+name = "corosensei"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6886a0c0f263965933c438626e7179139a62b978a33aa18281cbf0cd5a975f34"
+dependencies = [
+ "autocfg",
+ "cfg-if",
+ "libc",
+ "scopeguard",
+ "windows-sys",
+]
+
+[[package]]
+name = "libc"
+version = "0.2.191"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "proc-macro2"
+version = "1.0.107"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+dependencies = [
+ "unicode-ident",
+]
+
+[[package]]
+name = "quote"
+version = "1.0.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
+dependencies = [
+ "proc-macro2",
+]
+
+[[package]]
+name = "scopeguard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "unicode-ident"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-targets"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
+dependencies = [
+ "windows_aarch64_gnullvm",
+ "windows_aarch64_msvc",
+ "windows_i686_gnu",
+ "windows_i686_gnullvm",
+ "windows_i686_msvc",
+ "windows_x86_64_gnu",
+ "windows_x86_64_gnullvm",
+ "windows_x86_64_msvc",
+]
+
+[[package]]
+name = "windows_aarch64_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
+
+[[package]]
+name = "windows_aarch64_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
+
+[[package]]
+name = "windows_i686_gnu"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
+
+[[package]]
+name = "windows_i686_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
+
+[[package]]
+name = "windows_i686_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
+
+[[package]]
+name = "windows_x86_64_gnu"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
+
+[[package]]
+name = "windows_x86_64_gnullvm"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
+
+[[package]]
+name = "windows_x86_64_msvc"
+version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "yansi"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
+
+[[patch.unused]]
+name = "colibri-pack"
+version = "0.1.0"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
+
+[[patch.unused]]
+name = "colibri-std"
+version = "0.1.0"
+source = "git+https://github.com/jalatodeguerra/Colibri?rev=c7b12eaca8fd904ae23cc41612c92526ead19a67#c7b12eaca8fd904ae23cc41612c92526ead19a67"
