@@ -19,7 +19,10 @@ use clack_extensions::audio_ports::{
 };
 use clack_extensions::latency::{PluginLatency, PluginLatencyImpl};
 use clack_extensions::log::{HostLog, LogSeverity};
-use clack_extensions::note_ports::{NotePortInfoWriter, PluginNotePorts, PluginNotePortsImpl};
+use clack_extensions::note_ports::{
+    NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts,
+    PluginNotePortsImpl,
+};
 use clack_extensions::params::{
     HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, ParamRescanFlags,
     PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
@@ -30,6 +33,7 @@ use clack_plugin::events::Pckn;
 use clack_plugin::events::event_types::{
     ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
 };
+use clack_plugin::events::event_types::NoteExpressionType;
 use clack_plugin::events::spaces::CoreEventSpace;
 use clack_plugin::host::HostInfo;
 use clack_plugin::plugin::PluginInstance;
@@ -152,6 +156,7 @@ pub struct Shared<'a> {
     /// the host); the main thread logs it once for each activation.
     bad_buffers: BadBuffers,
     sidechain: bool,
+    notes: bool,
     object: usize,
 }
 
@@ -258,12 +263,23 @@ impl PluginAudioPortsImpl for Main<'_> {
     }
 }
 
+/// One note input port, in both dialects, CLAP preferred; no note output (note-end events and
+/// MIDI out are phase 2). A plugin without `Ports.notes` declares none.
 impl PluginNotePortsImpl for Main<'_> {
-    fn count(&self, _is_input: bool) -> u32 {
-        0
+    fn count(&self, is_input: bool) -> u32 {
+        u32::from(is_input && self.shared.notes)
     }
 
-    fn get(&self, _index: u32, _is_input: bool, _writer: &mut NotePortInfoWriter) {}
+    fn get(&self, index: u32, is_input: bool, writer: &mut NotePortInfoWriter) {
+        if index == 0 && is_input && self.shared.notes {
+            writer.set(&NotePortInfo {
+                id: ClapId::new(0),
+                name: b"Notes",
+                supported_dialects: NoteDialects::CLAP | NoteDialects::MIDI,
+                preferred_dialect: Some(NoteDialect::Clap),
+            });
+        }
+    }
 }
 
 impl PluginLatencyImpl for Main<'_> {
@@ -422,6 +438,7 @@ impl<S: ObjectSource> ColibriPlugin<S> {
                     fault: FaultCell::default(),
                     bad_buffers: BadBuffers::new(),
                     sidechain: program.sidechain,
+                    notes: program.notes,
                     object: S::object() as usize,
                 };
                 Ok((shared, move |shared: &'a Shared<'a>| {
@@ -717,34 +734,7 @@ impl HostSide for ClapSide<'_, '_, '_> {
     }
 
     fn event(&self, i: u32) -> Option<Norm> {
-        let e = self.input.get(i)?;
-        let time = e.header().time();
-        match e.as_core_event()? {
-            CoreEventSpace::NoteOn(n) => {
-                let p = n.pckn();
-                events::note(NOTE_ON, time, p.raw_key(), p.raw_channel(), n.velocity())
-            }
-            CoreEventSpace::NoteOff(n) => {
-                let p = n.pckn();
-                events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), n.velocity())
-            }
-            CoreEventSpace::NoteChoke(n) => {
-                let p = n.pckn();
-                events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), 0.0)
-            }
-            CoreEventSpace::Midi(m) => events::midi(time, m.data()),
-            CoreEventSpace::ParamValue(p) => {
-                let index = self.table.index_of(p.param_id()?.get())?;
-                Some(Norm {
-                    kind: PARAM,
-                    time,
-                    id: index as i32,
-                    chan: 0,
-                    value: p.value(),
-                })
-            }
-            _ => None,
-        }
+        normalise(self.input.get(i)?, self.table)
     }
 
     fn push(&mut self, event: HostOut) {
@@ -765,6 +755,49 @@ impl HostSide for ClapSide<'_, '_, '_> {
                     .output
                     .try_push(ParamGestureEndEvent::new(time, id(index))),
             };
+    }
+}
+
+/// One CLAP event as the package's `Events` has it (real-time design 9.2): CLAP note events and
+/// MIDI (whichever dialect the host chose) become the same kinds. A note choke is a note off
+/// (velocity 0); a note on of velocity 0 in MIDI is a note off; a note event for any key (`-1`)
+/// is no note and is dropped; the pressure note expression is a `PRESSURE` of its key. Events
+/// the package has no kind for (other expressions, SysEx, MIDI 2, transport) are not passed on,
+/// and neither is a parameter event for a CLAP id the plugin does not have.
+fn normalise(e: &clack_plugin::events::UnknownEvent, table: &ParamTable) -> Option<Norm> {
+    let time = e.header().time();
+    match e.as_core_event()? {
+        CoreEventSpace::NoteOn(n) => {
+            let p = n.pckn();
+            events::note(NOTE_ON, time, p.raw_key(), p.raw_channel(), n.velocity())
+        }
+        CoreEventSpace::NoteOff(n) => {
+            let p = n.pckn();
+            events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), n.velocity())
+        }
+        CoreEventSpace::NoteChoke(n) => {
+            let p = n.pckn();
+            events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), 0.0)
+        }
+        CoreEventSpace::NoteExpression(x) => {
+            if x.expression_type() != Some(NoteExpressionType::Pressure) {
+                return None;
+            }
+            let p = x.pckn();
+            events::key_pressure(time, p.raw_key(), p.raw_channel(), x.value())
+        }
+        CoreEventSpace::Midi(m) => events::midi(time, m.data()),
+        CoreEventSpace::ParamValue(p) => {
+            let index = table.index_of(p.param_id()?.get())?;
+            Some(Norm {
+                kind: PARAM,
+                time,
+                id: index as i32,
+                chan: 0,
+                value: p.value(),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -829,5 +862,77 @@ mod tests {
         assert!(!b.report() && !b.take(), "and not again while it persists");
         b.reset();
         assert!(b.report() && b.take(), "a new activation reports again");
+    }
+
+    fn table() -> ParamTable {
+        ParamTable::from_lists(
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 77.0],
+            &["P".to_string(), String::new()],
+        )
+        .unwrap()
+    }
+
+    fn norm(e: &impl AsRef<clack_plugin::events::UnknownEvent>) -> Option<Norm> {
+        normalise(e.as_ref(), &table())
+    }
+
+    #[test]
+    fn clap_note_events_become_notes() {
+        use clack_plugin::events::event_types::{NoteChokeEvent, NoteOffEvent, NoteOnEvent};
+        let on = norm(&NoteOnEvent::new(5, Pckn::new(0u16, 2u16, 60u16, 7u32), 0.5)).unwrap();
+        assert_eq!(
+            (on.kind, on.time, on.id, on.chan, on.value),
+            (NOTE_ON, 5, 60, 2, 0.5)
+        );
+        let off = norm(&NoteOffEvent::new(6, Pckn::new(0u16, 2u16, 60u16, 7u32), 0.25)).unwrap();
+        assert_eq!((off.kind, off.id, off.value), (NOTE_OFF, 60, 0.25));
+        let choke = norm(&NoteChokeEvent::new(7, Pckn::new(0u16, 2u16, 60u16, 7u32))).unwrap();
+        assert_eq!((choke.kind, choke.id, choke.value), (NOTE_OFF, 60, 0.0));
+        // a wildcard key is no note
+        assert_eq!(norm(&NoteOnEvent::new(0, Pckn::match_all(), 1.0)), None);
+        assert_eq!(norm(&NoteChokeEvent::new(0, Pckn::match_all())), None);
+    }
+
+    #[test]
+    fn midi_events_become_notes_controllers_bend_and_pressure() {
+        use clack_plugin::events::event_types::MidiEvent;
+        let m = |t, d| norm(&MidiEvent::new(t, 0, d));
+        assert_eq!(m(1, [0x90, 64, 100]).unwrap().kind, NOTE_ON);
+        assert_eq!(m(1, [0x90, 64, 0]).unwrap().kind, NOTE_OFF);
+        assert_eq!(m(1, [0x80, 64, 0]).unwrap().kind, NOTE_OFF);
+        assert_eq!(m(2, [0xB0, 74, 127]).unwrap().kind, events::CC);
+        assert_eq!(m(3, [0xE0, 0, 127]).unwrap().kind, events::BEND);
+        assert_eq!(m(3, [0xD0, 9, 0]).unwrap().kind, events::PRESSURE);
+        assert_eq!(m(3, [0xA0, 60, 9]).unwrap().id, 60);
+        assert_eq!(m(3, [0xC0, 1, 0]), None, "program change");
+    }
+
+    #[test]
+    fn pressure_expressions_and_parameter_events() {
+        use clack_plugin::events::event_types::{NoteExpressionEvent, ParamValueEvent};
+        let p = Pckn::new(0u16, 1u16, 62u16, 0u32);
+        let pr = norm(&NoteExpressionEvent::new(
+            9,
+            p,
+            NoteExpressionType::Pressure,
+            0.75,
+        ))
+        .unwrap();
+        assert_eq!(
+            (pr.kind, pr.time, pr.id, pr.chan, pr.value),
+            (events::PRESSURE, 9, 62, 1, 0.75)
+        );
+        let vol = NoteExpressionEvent::new(9, p, NoteExpressionType::Volume, 0.75);
+        assert_eq!(norm(&vol), None, "other expressions are not passed on");
+        let v = norm(&ParamValueEvent::new(
+            4,
+            ClapId::new(77),
+            Pckn::match_all(),
+            0.5,
+        ))
+        .unwrap();
+        assert_eq!((v.kind, v.id, v.value), (PARAM, 0, 0.5));
+        let unknown = ParamValueEvent::new(4, ClapId::new(5), Pckn::match_all(), 0.5);
+        assert_eq!(norm(&unknown), None, "an unknown parameter is dropped");
     }
 }

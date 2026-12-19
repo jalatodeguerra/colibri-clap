@@ -70,10 +70,14 @@ pub struct ActivateConfig {
     pub out_channels: int
 }
 
-/// The audio ports a plugin declares: always one main input and one main output of the same
-/// width (the host decides the width, 1 to 64 channels), and optionally a sidechain input.
+/// The ports a plugin declares: always one main audio input and one main output of the same
+/// width (the host decides the width, 1 to 64 channels), optionally a sidechain input, and
+/// optionally one note input port (an instrument, or an effect that plays on notes). The note
+/// port takes CLAP note events and MIDI (CLAP preferred); `Events` has both as `NOTE_ON`,
+/// `NOTE_OFF`, `CC`, `BEND` and `PRESSURE`.
 pub struct Ports {
     pub sidechain: bool
+    pub notes: bool = false
 }
 
 // ---- constants ----
@@ -126,7 +130,7 @@ pub interface Plugin {
     fn latency(self) -> int => 0
     /// Frames of tail after the input stops.
     fn tail(self) -> int => 0
-    fn ports(self) -> Ports => Ports { sidechain: false }
+    fn ports(self) -> Ports => Ports { sidechain: false, notes: false }
     /// The saved state. The default stores the parameter values.
     fn save(self, p: ParamReader) -> Bytes => native.state_from_params(p)
     /// Restores a saved state. The default restores the parameter values.
@@ -218,6 +222,8 @@ pub fn host_latency() -> int => current().plugin.latency()
 pub fn host_tail() -> int => current().plugin.tail()
 
 pub fn host_sidechain() -> bool => current().plugin.ports().sidechain
+
+pub fn host_notes() -> bool => current().plugin.ports().notes
 
 pub fn host_save(p: ParamReader) -> Bytes => current().plugin.save(p)
 

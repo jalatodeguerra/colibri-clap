@@ -49,6 +49,7 @@ struct Fns {
     latency: Fn<(), i64>,
     tail: Fn<(), i64>,
     sidechain: Fn<(), bool>,
+    notes: Fn<(), bool>,
     save: Fn<(Handle<ParamReader>,), Bytes>,
     load: Fn<(Bytes, Handle<ParamWriter>), Result<(), String>>,
     make: Fn<MakeArgs, ()>,
@@ -65,6 +66,7 @@ pub struct Program {
     pub table: ParamTable,
     pub params: ParamValues,
     pub sidechain: bool,
+    pub notes: bool,
 }
 
 fn err(what: &str, e: impl std::fmt::Display) -> String {
@@ -119,6 +121,7 @@ impl Program {
             latency: f!("host_latency"),
             tail: f!("host_tail"),
             sidechain: f!("host_sidechain"),
+            notes: f!("host_notes"),
             save: f!("host_save"),
             load: f!("host_load"),
             make: f!("host_make"),
@@ -133,6 +136,7 @@ impl Program {
         let shared = link.shared();
         let link = vm.insert(link);
         let sidechain = f.sidechain.call(&mut vm, ()).map_err(call)?;
+        let notes = f.notes.call(&mut vm, ()).map_err(call)?;
         let mut program = Program {
             vm,
             f,
@@ -143,6 +147,7 @@ impl Program {
             table,
             params,
             sidechain,
+            notes,
         };
         let l = program.link;
         program

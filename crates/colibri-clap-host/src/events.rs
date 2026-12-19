@@ -17,6 +17,23 @@ pub const BEND: u8 = 5;
 /// `clap.PRESSURE`.
 pub const PRESSURE: u8 = 6;
 
+/// The `id` of a `PRESSURE` event that is not for one key (MIDI channel pressure).
+pub const ANY_KEY: i32 = -1;
+
+/// A pressure of one key: a CLAP pressure note expression (`value` 0 to 1, clamped).
+pub fn key_pressure(time: u32, key: i16, channel: i16, value: f64) -> Option<Norm> {
+    if key < 0 {
+        return None;
+    }
+    Some(Norm {
+        kind: PRESSURE,
+        time,
+        id: i32::from(key),
+        chan: i32::from(channel.max(0)),
+        value: value.clamp(0.0, 1.0),
+    })
+}
+
 /// One normalised event.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Norm {
@@ -66,7 +83,9 @@ pub fn midi(time: u32, data: [u8; 3]) -> Option<Norm> {
             let raw = (i32::from(d2 & 0x7F) << 7) | i32::from(d1 & 0x7F);
             (BEND, 0, f64::from(raw - 8192) / 8192.0)
         }
-        0xD0 => (PRESSURE, 0, unit(d1)),
+        // Polyphonic key pressure: the id is the key. Channel pressure: every key (-1).
+        0xA0 => (PRESSURE, i32::from(d1 & 0x7F), unit(d2)),
+        0xD0 => (PRESSURE, ANY_KEY, unit(d1)),
         _ => return None,
     };
     Some(Norm {
@@ -153,7 +172,18 @@ mod tests {
         let low = midi(0, [0xE0, 0, 0]).unwrap();
         assert_eq!(low.value, -1.0);
         let pr = midi(0, [0xD2, 127, 0]).unwrap();
-        assert_eq!((pr.kind, pr.chan, pr.value), (PRESSURE, 2, 1.0));
+        assert_eq!(
+            (pr.kind, pr.id, pr.chan, pr.value),
+            (PRESSURE, ANY_KEY, 2, 1.0)
+        );
+        let poly = midi(0, [0xA1, 61, 127]).unwrap();
+        assert_eq!(
+            (poly.kind, poly.id, poly.chan, poly.value),
+            (PRESSURE, 61, 1, 1.0)
+        );
+        let k = key_pressure(4, 60, -1, 1.5).unwrap();
+        assert_eq!((k.kind, k.id, k.chan, k.value), (PRESSURE, 60, 0, 1.0));
+        assert_eq!(key_pressure(4, -1, 0, 0.5), None);
         assert_eq!(
             midi(0, [0xC0, 5, 0]),
             None,
