@@ -105,6 +105,9 @@ pub struct Shared<'a> {
     table: Arc<ParamTable>,
     params: ParamValues,
     fault: FaultCell,
+    /// Set by the audio thread when the host's buffers are unusable (no allocation, no call into
+    /// the host); the main thread logs it once.
+    bad_buffers: AtomicBool,
     sidechain: bool,
     object: usize,
 }
@@ -159,6 +162,12 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {
             self.log(
                 LogSeverity::PluginMisbehaving,
                 &describe_fault(view.as_ref(), &fault),
+            );
+        }
+        if self.shared.bad_buffers.swap(false, Ordering::Acquire) {
+            self.log(
+                LogSeverity::PluginMisbehaving,
+                "the host gave audio buffers the plugin cannot use (no 32-bit data, or over 64 channels): its output is silent",
             );
         }
         self.pump_program();
@@ -344,6 +353,8 @@ impl<S: ObjectSource> Plugin for ColibriPlugin<S> {
             .register::<PluginState>()
             .register::<PluginLatency>()
             .register::<PluginTail>();
+        #[cfg(feature = "alloc-audit")]
+        builder.register::<crate::audit::AllocAudit>();
     }
 }
 
@@ -366,6 +377,7 @@ impl<S: ObjectSource> ColibriPlugin<S> {
                     table: Arc::new(program.table.clone()),
                     params: program.params.clone(),
                     fault: FaultCell::default(),
+                    bad_buffers: AtomicBool::new(false),
                     sidechain: program.sidechain,
                     object: S::object() as usize,
                 };
@@ -393,7 +405,6 @@ pub struct Proc<'a, S> {
     inst: Box<Instance>,
     activation: Option<Activation>,
     tail: TailLength,
-    started: bool,
     _s: PhantomData<fn() -> S>,
 }
 
@@ -418,6 +429,13 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
             in_channels: 2,
             out_channels: 2,
         };
+        // The ports are declared with 2 channels; a block of the compiled code has at most
+        // `MAX_CHANNELS` per port and is never given a truncated one.
+        if cfg.in_channels as usize > MAX_CHANNELS || cfg.out_channels as usize > MAX_CHANNELS {
+            return Err(failure(format!(
+                "the plugin's ports have more than {MAX_CHANNELS} channels"
+            )));
+        }
         let mut program = main.program.borrow_mut();
         // SAFETY: `S::object()` is the address of the linked record.
         let (inst, activation) = unsafe { program.activate(&cfg, S::object()) }.map_err(failure)?;
@@ -429,16 +447,15 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
             inst,
             activation: Some(activation),
             tail,
-            started: false,
             _s: PhantomData,
         })
     }
 
     fn deactivate(mut self, main: &Main<'a>) {
+        // A gesture still open now stays unended: the host takes no events outside `process`
+        // and `flush`, and the next activation builds a new instance. Forget it explicitly.
+        self.inst.forget_gestures();
         if let Some(activation) = self.activation.take() {
-            if self.inst.is_faulted() {
-                activation.restore_guards();
-            }
             main.program.borrow_mut().deactivate(activation);
         }
         main.pump_program();
@@ -449,10 +466,9 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
     }
 
     fn start_processing(&mut self) -> Result<(), PluginError> {
-        if self.started {
-            self.run_reset();
-        }
-        self.started = true;
+        // `reset` runs before the first `process` after every activation (and after every stop),
+        // as well as on a host reset (`Processor.reset`'s promise).
+        self.run_reset();
         Ok(())
     }
 
@@ -464,18 +480,29 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
         mut audio: Audio,
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
+        let _audit = crate::audit::Armed::new();
         let _ftz = FlushDenormals::new();
         let frames = audio.frames_count();
         let (ins, outs) = audio.raw_buffers();
         let mut in_ptrs = [std::ptr::null::<f32>(); MAX_CHANNELS];
         let mut out_ptrs = [std::ptr::null_mut::<f32>(); MAX_CHANNELS];
         let mut side_ptrs = [std::ptr::null::<f32>(); MAX_CHANNELS];
-        let n_in = channels(ins.first(), &mut in_ptrs, |p| p.cast_const())?;
-        let n_out = channels(outs.first(), &mut out_ptrs, |p| p)?;
+        let n_in = channels(ins.first(), &mut in_ptrs, |p| p.cast_const());
+        let n_out = channels(outs.first(), &mut out_ptrs, |p| p);
         let n_side = if self.shared.sidechain {
-            channels(ins.get(1), &mut side_ptrs, |p| p.cast_const())?
+            channels(ins.get(1), &mut side_ptrs, |p| p.cast_const())
         } else {
-            0
+            Some(0)
+        };
+        let (Some(n_in), Some(n_out), Some(n_side)) = (n_in, n_out, n_side) else {
+            // Buffers the plugin cannot use: silence what can be silenced, say so on the main
+            // thread, and do not run the code.
+            if let Some(out) = outs.first_mut() {
+                silence_port(out, frames);
+            }
+            self.shared.bad_buffers.store(true, Ordering::Release);
+            self.shared.host.request_callback();
+            return Ok(ProcessStatus::Sleep);
         };
         let block = BlockIo {
             frames,
@@ -491,17 +518,49 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
             table: &self.shared.table,
         };
         let result = self.inst.process_block(&block, &mut side);
-        self.finish(result)
+        let status = self.finish(result);
+        if let Some(out) = outs.first_mut() {
+            // Real audio is not constant; the silence of a fault is, in every channel.
+            out.constant_mask = match status {
+                ProcessStatus::Sleep if self.inst.is_faulted() => all_channels(n_out),
+                _ => 0,
+            };
+        }
+        Ok(status)
     }
+}
+
+/// A mask with one bit for each of `n` channels.
+fn all_channels(n: usize) -> u64 {
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+/// Zeroes a port's channels, as far as the host gave them (any channel count).
+fn silence_port(buf: &mut clap_sys::audio_buffer::clap_audio_buffer, frames: u32) {
+    if !buf.data32.is_null() {
+        for c in 0..buf.channel_count as usize {
+            // SAFETY: `data32` holds `channel_count` channel pointers of `frames` samples each.
+            unsafe {
+                let ch = *buf.data32.add(c);
+                if !ch.is_null() {
+                    std::ptr::write_bytes(ch, 0, frames as usize);
+                }
+            }
+        }
+    }
+    buf.constant_mask = u64::MAX;
 }
 
 impl<S> Proc<'_, S> {
     fn run_reset(&mut self) {
+        let _audit = crate::audit::Armed::new();
         if let Err(f) = self.inst.reset() {
             self.fault(&f);
         }
     }
 
+    /// Records the fault for the main thread, which logs it once, and asks for a callback. Both
+    /// are allocation-free and take no lock.
     fn fault(&mut self, f: &colibri_rt_abi::Fault) {
         self.shared.fault.record(f);
         if let Some(a) = &mut self.activation {
@@ -510,45 +569,51 @@ impl<S> Proc<'_, S> {
         self.shared.host.request_callback();
     }
 
-    fn finish(&mut self, result: BlockResult) -> Result<ProcessStatus, PluginError> {
+    /// The status the host is given. A fault is never an `Err`: clack logs an error of `process`
+    /// through the host (it allocates a message, or prints, on the audio thread, on every block
+    /// that faults). The outputs are already silent; `Sleep` says the plugin has nothing more to
+    /// give until it is activated again (it is dead until then), which lets the host stop calling
+    /// it, and the fault is reported on the main thread instead.
+    fn finish(&mut self, result: BlockResult) -> ProcessStatus {
         match result {
-            BlockResult::Done(s) => Ok(match s {
+            BlockResult::Done(s) => match s {
                 Status::Continue => ProcessStatus::Continue,
                 Status::ContinueIfNotQuiet => ProcessStatus::ContinueIfNotQuiet,
                 Status::Tail => ProcessStatus::Tail,
                 Status::Sleep => ProcessStatus::Sleep,
-            }),
+            },
             BlockResult::Fault(f) => {
                 self.fault(&f);
-                Err(PluginError::Message("the audio code faulted"))
+                ProcessStatus::Sleep
             }
-            BlockResult::AlreadyFaulted => Err(PluginError::Message("the audio code faulted")),
+            BlockResult::AlreadyFaulted => ProcessStatus::Sleep,
         }
     }
 }
 
-/// The pointers of a port's channels (at most [`MAX_CHANNELS`]); a port with no 32-bit data is
-/// an error, since the plugin declares 32-bit ports only.
+/// The pointers of a port's channels; `None` for a port the plugin cannot use: more than
+/// [`MAX_CHANNELS`] channels (never truncated) or channels with no 32-bit data (the plugin
+/// declares 32-bit ports only).
 fn channels<T: Copy>(
     buf: Option<&clap_sys::audio_buffer::clap_audio_buffer>,
     out: &mut [T; MAX_CHANNELS],
     cast: impl Fn(*mut f32) -> T,
-) -> Result<usize, PluginError> {
+) -> Option<usize> {
     let Some(b) = buf else {
-        return Ok(0);
+        return Some(0);
     };
-    let n = (b.channel_count as usize).min(MAX_CHANNELS);
+    let n = b.channel_count as usize;
     if n == 0 {
-        return Ok(0);
+        return Some(0);
     }
-    if b.data32.is_null() {
-        return Err(PluginError::Message("the host gave no 32-bit audio"));
+    if n > MAX_CHANNELS || b.data32.is_null() {
+        return None;
     }
     for (c, slot) in out.iter_mut().enumerate().take(n) {
         // SAFETY: `data32` holds `channel_count` channel pointers.
         *slot = cast(unsafe { *b.data32.add(c) });
     }
-    Ok(n)
+    Some(n)
 }
 
 fn transport_of(t: &clack_plugin::events::event_types::TransportEvent) -> Transport {
@@ -639,7 +704,10 @@ impl HostSide for ClapSide<'_, '_, '_> {
 
     fn push(&mut self, event: HostOut) {
         let id = |index: usize| ClapId::new(self.table.params[index].clap_id);
-        // A host whose output list is full drops the event: nothing to do about it here.
+        // A host whose output list is full drops the event: nothing to do about it here. That
+        // includes the end of a gesture (the wrapper's own, after a fault too): the host that
+        // refuses it leaves a gesture open on its side, which is the host's fault, not a state
+        // the plugin can repair.
         let _ =
             match event {
                 HostOut::Value { time, index, value } => self.output.try_push(
@@ -652,5 +720,57 @@ impl HostSide for ClapSide<'_, '_, '_> {
                     .output
                     .try_push(ParamGestureEndEvent::new(time, id(index))),
             };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap_sys::audio_buffer::clap_audio_buffer;
+
+    fn buffer(channels: &mut [Vec<f32>], count: u32) -> (clap_audio_buffer, Vec<*mut f32>) {
+        let mut ptrs: Vec<*mut f32> = channels.iter_mut().map(|c| c.as_mut_ptr()).collect();
+        let buf = clap_audio_buffer {
+            data32: if ptrs.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                ptrs.as_mut_ptr()
+            },
+            data64: std::ptr::null_mut(),
+            channel_count: count,
+            latency: 0,
+            constant_mask: 0,
+        };
+        (buf, ptrs)
+    }
+
+    #[test]
+    fn a_port_the_plugin_cannot_use_is_refused_not_truncated() {
+        let mut out = [std::ptr::null_mut::<f32>(); MAX_CHANNELS];
+        let mut data = vec![vec![0.0f32; 4]; 2];
+        let (stereo, _keep) = buffer(&mut data, 2);
+        assert_eq!(channels(Some(&stereo), &mut out, |p| p), Some(2));
+        assert_eq!(channels(None, &mut out, |p| p), Some(0));
+        // more channels than a block can carry
+        let (many, _keep) = buffer(&mut data, MAX_CHANNELS as u32 + 1);
+        assert_eq!(channels(Some(&many), &mut out, |p| p), None);
+        // channels but no 32-bit data
+        let (none, _keep) = buffer(&mut [], 2);
+        assert_eq!(channels(Some(&none), &mut out, |p| p), None);
+        // exactly the most
+        let mut full = vec![vec![0.0f32; 1]; MAX_CHANNELS];
+        let (max, _keep) = buffer(&mut full, MAX_CHANNELS as u32);
+        assert_eq!(channels(Some(&max), &mut out, |p| p), Some(MAX_CHANNELS));
+    }
+
+    #[test]
+    fn silence_zeroes_every_channel_and_marks_the_port_constant() {
+        let mut data = vec![vec![1.0f32; 4]; 3];
+        let (mut buf, _keep) = buffer(&mut data, 3);
+        silence_port(&mut buf, 4);
+        assert_eq!(buf.constant_mask, u64::MAX);
+        assert!(data.iter().all(|c| c.iter().all(|x| *x == 0.0)));
+        assert_eq!(all_channels(2), 0b11);
+        assert_eq!(all_channels(64), u64::MAX);
     }
 }

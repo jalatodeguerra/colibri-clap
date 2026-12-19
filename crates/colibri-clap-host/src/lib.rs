@@ -9,13 +9,15 @@
 //! * [`instance`], [`process`]: the `IoBlock` of an activated plugin, the shims of its host
 //!   functions and the per-block wrapper;
 //! * [`program`]: the main-thread Vm of one plugin instance;
-//! * [`plugin`], [`entry`]: the binding to CLAP (clack).
+//! * [`plugin`], [`entry`]: the binding to CLAP (clack);
+//! * [`audit`]: the allocation audit of the audio thread (feature `alloc-audit`, for tests).
 
 #[cfg(panic = "abort")]
 compile_error!(
     "colibri-clap-host needs panic = \"unwind\": the shims catch panics so that they do not cross compiled code"
 );
 
+pub mod audit;
 pub mod blocks;
 pub mod entry;
 pub mod events;

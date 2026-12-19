@@ -129,6 +129,9 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
+ "colibri-pack",
+ "colibri-rt-abi",
+ "colibri-runtime",
 ]
 
 [[package]]

@@ -37,6 +37,9 @@ pub struct BuildOptions {
     pub host_crate: Option<PathBuf>,
     /// Extra arguments for `colibri build-rt`.
     pub rt_args: Vec<String>,
+    /// For tests (not in the usage text): build the library with the host crate's `alloc-audit`
+    /// feature, a counting allocator on the audio thread, and the object for it (`--rt-audit`).
+    pub alloc_audit: bool,
 }
 
 const USAGE: &str = "\
@@ -67,6 +70,7 @@ pub fn parse_build(args: &[String], env_colibri: Option<String>) -> Result<Build
     let mut target_dir = None;
     let mut host_crate = None;
     let mut rt_args = Vec::new();
+    let mut alloc_audit = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |what: &str| {
@@ -80,6 +84,7 @@ pub fn parse_build(args: &[String], env_colibri: Option<String>) -> Result<Build
             "--work" => work = Some(PathBuf::from(value("--work")?)),
             "--target-dir" => target_dir = Some(PathBuf::from(value("--target-dir")?)),
             "--host-crate" => host_crate = Some(PathBuf::from(value("--host-crate")?)),
+            "--alloc-audit" => alloc_audit = true,
             "--" => {
                 rt_args.extend(it.by_ref().cloned());
                 break;
@@ -111,6 +116,7 @@ pub fn parse_build(args: &[String], env_colibri: Option<String>) -> Result<Build
         target_dir,
         host_crate,
         rt_args,
+        alloc_audit,
     })
 }
 
@@ -169,6 +175,9 @@ mod tests {
         assert_eq!(o.out, PathBuf::from("out/gain.clap"));
         assert_eq!(o.colibri, PathBuf::from("/x/colibri"));
         assert!(o.rt_args.is_empty());
+        assert!(!o.alloc_audit);
+        let o = parse_build(&args(&[".", "-o", "a.clap", "--alloc-audit"]), None).unwrap();
+        assert!(o.alloc_audit);
     }
 
     #[test]

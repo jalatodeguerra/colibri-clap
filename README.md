@@ -13,6 +13,7 @@ Status: milestone 1. `examples/gain`, written only in Colibri, builds into a `ga
 | `crates/colibri-clap/` | the `colibri-clap` tool: `colibri-clap build` |
 | `examples/gain/` | a stereo gain with one parameter, in Colibri only |
 | `examples/gesture/` | a plugin that answers parameter changes through the parameter output (values and gestures) and faults on purpose: it tests the shims and the fault path through compiled code |
+| `examples/probe/` | a plugin that tests the host layer: two processor classes (the one `make` returns must be called) and a `reset` the first block depends on |
 | `scripts/validate.sh` | builds clap-validator 0.4.1 and runs it on a plugin |
 
 The audio code of a plugin (`@realtime process`) is compiled ahead of time by `colibri build-rt` into an object that is linked into the plugin library; everything that is not on the audio thread (description, parameter text, state, `make`) runs in a Colibri Vm on the main thread. The design is in the Colibri repository's real-time design (the `clap` package, section 9).
@@ -42,10 +43,15 @@ Anything after `--` goes to `colibri build-rt` (the loop budget options, for ins
 colibri test packages/clap      # the package's own tests, in the interpreter
 colibri test examples/gain      # the examples' tests, in the interpreter
 colibri test examples/gesture
+colibri test examples/probe
 cargo test --workspace          # the crates; with COLIBRI set (and on Linux) it also builds
-                                # gain.clap, loads it, runs audio through the compiled code and
-                                # checks the audio thread allocates nothing
+                                # the examples, loads them, runs audio through the compiled code
+                                # and checks the audio thread allocates nothing
 ```
+
+The allocation check is real: the tests build the plugins with the hidden option `--alloc-audit`, which puts a counting allocator inside the plugin library (cargo feature `alloc-audit` of `colibri-clap-host`, armed on the audio thread around `process` and `reset`) and lets the test host read the count through a private CLAP extension. A counter in the test host cannot see the plugin's allocations: the library has an allocator of its own.
+
+A block that faults never returns an error to the host (clack would log it on the audio thread): the outputs are silent and marked constant, the status is `Sleep`, and the fault is logged once on the main thread.
 
 ## Validating
 

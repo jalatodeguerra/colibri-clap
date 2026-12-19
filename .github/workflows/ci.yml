@@ -49,10 +49,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          # The generated plugin library has its own target folder, under the repository's.
+          # The repository's workspace, and the generated plugin project (a workspace of its own,
+          # which `Build gain.clap` below puts in `target/ci-plugin-work/cdylib`) with the
+          # target folder it shares with the tests (`COLIBRI_CLAP_TARGET_DIR` below). Each entry
+          # is `workspace folder -> its target folder`, relative to the workspace folder.
           workspaces: |
-            .
-            target/ci-plugin-target
+            . -> target
+            target/ci-plugin-work/cdylib -> ../../ci-plugin-target
       # `colibri` of the revision this repository is pinned to, with `colibri build-rt` (the
       # `aot` feature). Cached by that revision: it is built again only when `colibri-rev.txt`
       # changes.
@@ -67,7 +70,10 @@ jobs:
           key: colibri-${{ runner.os }}-${{ steps.rev.outputs.rev }}
       - name: Build colibri
         if: steps.colibri-cache.outputs.cache-hit != 'true'
+        # Without this repository's `-D warnings`: the warnings of Colibri's own crates are not
+        # ours to fix.
         run: >
+          env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS
           cargo install
           --git https://github.com/jalatodeguerra/Colibri
           --rev ${{ steps.rev.outputs.rev }}
@@ -81,6 +87,7 @@ jobs:
       - run: colibri test packages/clap
       - run: colibri test examples/gain
       - run: colibri test examples/gesture
+      - run: colibri test examples/probe
       # Builds gain.clap with `colibri-clap build` and loads it (tests/gain.rs).
       - run: cargo test -p colibri-clap
         env:
@@ -90,6 +97,14 @@ jobs:
           cargo run -p colibri-clap -- build examples/gain
           -o target/gain.clap
           --colibri "$COLIBRI"
+          --work target/ci-plugin-work
           --target-dir target/ci-plugin-target
+      # The build of clap-validator (a few minutes) is cached by its commit, which
+      # `scripts/validate.sh` checks the clone against (keep the two in step).
+      - name: Cache clap-validator
+        uses: actions/cache@v4
+        with:
+          path: target/clap-validator/target/release/clap-validator
+          key: clap-validator-${{ runner.os }}-152b9823e992d782c5c1fd33bca0295478b919aa
       - name: clap-validator 0.4.1
         run: scripts/validate.sh target/gain.clap

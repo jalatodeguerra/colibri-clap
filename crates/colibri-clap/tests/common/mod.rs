@@ -2,49 +2,52 @@
 //! blocks of audio through it on a thread of its own.
 #![allow(dead_code)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use clack_host::events::event_types::ParamValueEvent;
+use clack_host::extensions::prelude::*;
 use clack_host::prelude::*;
 
-// ---- counts the allocations of the thread that runs `process` ----
-struct Counting;
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-thread_local! { static ARMED: Cell<bool> = const { Cell::new(false) }; }
+// ---- the allocation audit of the plugin library ----
+//
+// The plugin library has an allocator of its own, so a counter in this test binary sees nothing
+// of what the plugin allocates. The plugins these tests build are built with `--alloc-audit`:
+// the library then counts, inside its own allocator, what its audio thread allocates in
+// `process` and `reset`, and answers for the count through a private extension (the table below
+// is the one of `colibri-clap-host`'s `audit.rs`).
 
-// SAFETY: forwards to the system allocator, counting.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if ARMED.with(Cell::get) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: as the caller's.
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if ARMED.with(Cell::get) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: as the caller's.
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if ARMED.with(Cell::get) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: as the caller's.
-        unsafe { System.realloc(p, l, n) }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AuditVTable {
+    count: unsafe extern "C" fn(*const c_void) -> u64,
+}
+
+#[derive(Clone, Copy)]
+struct AllocAudit(RawExtension<PluginExtensionSide, AuditVTable>);
+
+// SAFETY: `AuditVTable` is the table of the extension this name has, on the plugin's side.
+unsafe impl Extension for AllocAudit {
+    const IDENTIFIERS: &[&CStr] = &[c"colibri-clap.alloc-audit/1"];
+    type ExtensionSide = PluginExtensionSide;
+
+    unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        // SAFETY: the plugin answered for this name.
+        Self(unsafe { raw.cast() })
     }
 }
 
-#[global_allocator]
-static A: Counting = Counting;
+/// The allocations the plugin library has counted on armed threads so far.
+pub fn audited_allocations(inst: &mut PluginInstance<Host>) -> u64 {
+    let h = inst.plugin_handle();
+    let ext = h
+        .get_extension::<AllocAudit>()
+        .expect("the plugin was not built with --alloc-audit");
+    // SAFETY: the table is the plugin's, and lives as long as the instance.
+    unsafe { (ext.0.as_ptr().as_ref().count)(ext.0.plugin_ptr().as_ptr().cast()) }
+}
 
 pub struct Shared;
 impl<'a> SharedHandler<'a> for Shared {
@@ -86,6 +89,7 @@ pub fn built(example: &str) -> Option<PathBuf> {
             .arg(repo().join("examples").join(example))
             .arg("-o")
             .arg(&out)
+            .arg("--alloc-audit")
             .arg("--colibri")
             .arg(&colibri)
             .arg("--work")
@@ -127,12 +131,23 @@ pub type Out = (u8, u32, u32, f64);
 pub struct Run {
     /// The left output channel of every block, one after the other.
     pub out: Vec<f32>,
-    /// What each block returned: `true` for a success.
-    pub ok: Vec<bool>,
+    /// What each block returned. `process` must never return an error (clack would log it
+    /// through the host on the audio thread), so a faulted block is a quiet status here.
+    pub status: Vec<ProcessStatus>,
+    /// The constant mask the plugin left on its output port, per block.
+    pub masks: Vec<u64>,
     /// The output events of each block.
     pub events: Vec<Vec<Out>>,
-    /// How many allocations the audio thread made inside `process`.
+    /// How many allocations the plugin's audio thread made in `process` and `reset` (counted by
+    /// the allocator inside the plugin library, see above).
     pub allocs: u64,
+}
+
+/// What the host does besides processing.
+#[derive(Default)]
+pub struct Options {
+    /// Blocks that the host `reset`s the plugin before.
+    pub resets: Vec<usize>,
 }
 
 /// Runs `blocks` blocks (on another thread: the audio thread), with `events(b)` as the input
@@ -142,15 +157,26 @@ pub fn run(
     blocks: usize,
     events: &(dyn Fn(usize) -> Vec<(u32, u32, f64)> + Sync),
 ) -> Run {
+    run_with(inst, blocks, events, &Options::default())
+}
+
+pub fn run_with(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<(u32, u32, f64)> + Sync),
+    options: &Options,
+) -> Run {
     let cfg = PluginAudioConfiguration {
         sample_rate: SR,
         min_frames_count: 1,
         max_frames_count: BLOCK as u32,
     };
+    let before = audited_allocations(inst);
     let proc = inst.activate(|_, _| (), cfg).expect("activate");
     let mut result = Run {
         out: Vec::new(),
-        ok: Vec::new(),
+        status: Vec::new(),
+        masks: Vec::new(),
         events: Vec::new(),
         allocs: 0,
     };
@@ -166,6 +192,9 @@ pub fn run(
             let mut ev_buf = EventBuffer::with_capacity(4096);
             let mut out_ev_buf = EventBuffer::with_capacity(64);
             for b in 0..blocks {
+                if options.resets.contains(&b) {
+                    proc.reset();
+                }
                 for i in 0..BLOCK {
                     in_l[i] = input(b, i);
                     in_r[i] = -input(b, i);
@@ -200,8 +229,6 @@ pub fn run(
                             .map(|c| c.as_mut_slice()),
                     ),
                 }]);
-                ALLOCS.store(0, Ordering::Relaxed);
-                ARMED.with(|a| a.set(true));
                 let st = proc.process(
                     &input_audio,
                     &mut output_audio,
@@ -210,9 +237,12 @@ pub fn run(
                     Some((b * BLOCK) as u64),
                     None,
                 );
-                ARMED.with(|a| a.set(false));
-                result.allocs += ALLOCS.load(Ordering::Relaxed);
-                result.ok.push(st.is_ok());
+                result.status.push(
+                    st.expect("process returned an error: clack logs those on the audio thread"),
+                );
+                result
+                    .masks
+                    .push(output_audio.as_raw_buffers()[0].constant_mask);
                 result.out.extend_from_slice(&out_l);
                 result.events.push(read_events(&out_ev_buf));
             }
@@ -221,6 +251,7 @@ pub fn run(
         let stopped = h.join().unwrap();
         inst.deactivate(stopped);
     });
+    result.allocs = audited_allocations(inst) - before;
     result
 }
 

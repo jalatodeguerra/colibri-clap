@@ -1,0 +1,5 @@
+[package]
+name = "probe"
+
+[dependencies]
+clap = { path = "../../packages/clap" }

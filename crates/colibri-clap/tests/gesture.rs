@@ -5,6 +5,7 @@
 
 mod common;
 
+use clack_host::prelude::ProcessStatus;
 use common::{BLOCK, input, instance, load, run};
 
 const ID: &str = "dev.colibri.gesture";
@@ -23,7 +24,7 @@ fn a_parameter_change_is_answered_with_a_gesture_and_a_value() {
             vec![]
         }
     });
-    assert!(r.ok.iter().all(|ok| *ok));
+    assert!(r.status.iter().all(|s| *s == ProcessStatus::Continue));
     assert!(r.events[0].is_empty() && r.events[2].is_empty());
     // begin, value, end for each change, in time order; Mirror is parameter 1. A gesture event
     // has the time of the latest event before it (the first begin has none: frame 0).
@@ -56,8 +57,13 @@ fn a_fault_in_the_audio_code_silences_the_plugin_and_reactivation_recovers() {
         if b == 1 { vec![(10, 0, 0.987)] } else { vec![] }
     });
     // block 0 is fine, block 1 faults (a parameter index outside the table), and so does every
-    // block after it, silent, until the plugin is activated again
-    assert_eq!(r.ok, vec![true, false, false, false]);
+    // block after it, silent, until the plugin is activated again. A faulted block is a quiet
+    // status with its output marked constant (silence), never `CLAP_PROCESS_ERROR`: clack logs
+    // an error of `process` through the host, on the audio thread, on every block.
+    use ProcessStatus::{Continue, Sleep};
+    assert_eq!(r.status, vec![Continue, Sleep, Sleep, Sleep]);
+    assert_eq!(r.masks, vec![0, 0b11, 0b11, 0b11]);
+    assert_eq!(r.allocs, 0, "the fault path allocated on the audio thread");
     for i in 0..BLOCK {
         assert_eq!(r.out[i], input(0, i));
         assert_eq!(r.out[BLOCK + i], 0.0, "block 1 is silent");
@@ -66,8 +72,10 @@ fn a_fault_in_the_audio_code_silences_the_plugin_and_reactivation_recovers() {
     assert!(r.events[2].is_empty());
     // a new activation runs again
     let r = run(&mut inst, 2, &|_| vec![]);
-    assert_eq!(r.ok, vec![true, true]);
+    assert_eq!(r.status, vec![ProcessStatus::Continue; 2]);
+    assert_eq!(r.masks, vec![0, 0]);
     assert_eq!(r.out[7], input(0, 7));
+    assert_eq!(r.allocs, 0);
 }
 
 #[test]
@@ -82,7 +90,8 @@ fn the_gesture_that_was_open_when_the_code_faulted_is_ended() {
     let r = run(&mut inst, 2, &|b| {
         if b == 0 { vec![(10, 0, 0.987)] } else { vec![] }
     });
-    assert_eq!(r.ok, vec![false, false]);
+    assert_eq!(r.status, vec![ProcessStatus::Sleep; 2]);
+    assert_eq!(r.allocs, 0, "the fault path allocated on the audio thread");
     assert_eq!(
         r.events[0],
         vec![(2, 0, 1, 0.0), (3, (BLOCK - 1) as u32, 1, 0.0)]

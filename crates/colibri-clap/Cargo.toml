@@ -7,9 +7,17 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[dependencies]
+# The same revision as the host crate's: what `colibri_runtime::program_id` says here is what the
+# plugin's runtime will say when it loads the plugin.
+colibri-rt-abi = { workspace = true }
+colibri-runtime = { workspace = true, features = ["activate"] }
+colibri-pack = { workspace = true }
+
 [lints]
 workspace = true
 
 [dev-dependencies]
 clack-host = "0.2.0"
 clack-extensions = { version = "0.2.0", features = ["clack-host", "params", "state", "audio-ports"] }
+colibri-rt-abi = { workspace = true, features = ["rt"] }
