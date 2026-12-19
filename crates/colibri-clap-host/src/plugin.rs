@@ -949,7 +949,13 @@ fn normalise(e: &clack_plugin::events::UnknownEvent, table: &ParamTable) -> Opti
                 return None;
             }
             let p = x.pckn();
-            events::key_pressure(time, p.raw_key(), p.raw_channel(), x.value())
+            events::key_pressure(
+                time,
+                p.raw_key(),
+                p.raw_channel(),
+                p.raw_note_id(),
+                x.value(),
+            )
         }
         CoreEventSpace::Midi(m) => events::midi(time, m.data()),
         CoreEventSpace::ParamValue(p) => {
@@ -1173,6 +1179,14 @@ mod tests {
             (pr.kind, pr.time, pr.id, pr.chan, pr.value),
             (events::PRESSURE, 9, 62, 1, 0.75)
         );
+        let by_id = norm(&NoteExpressionEvent::new(
+            9,
+            Pckn::new(0u16, 0u16, clack_plugin::events::Match::All, 7u32),
+            NoteExpressionType::Pressure,
+            0.5,
+        ))
+        .expect("addressed by its id alone");
+        assert_eq!((by_id.id, by_id.chan, by_id.note_id), (-1, 0, 7));
         let vol = NoteExpressionEvent::new(9, p, NoteExpressionType::Volume, 0.75);
         assert_eq!(norm(&vol), None, "other expressions are not passed on");
         let v = norm(&ParamValueEvent::new(

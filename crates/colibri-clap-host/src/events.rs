@@ -21,17 +21,26 @@ pub const PRESSURE: u8 = 6;
 pub const ANY_KEY: i32 = -1;
 
 /// A pressure of one key: a CLAP pressure note expression (`value` 0 to 1, clamped).
-pub fn key_pressure(time: u32, key: i16, channel: i16, value: f64) -> Option<Norm> {
-    if key < 0 {
+///
+/// A key of `-1` with a `note_id` is a note addressed by its id alone: its key (and a channel of
+/// `-1`) stay `-1` until [`NoteIds::resolve`] fills them from the note on, or drops it. With no
+/// id, a key of `-1` is no note and is dropped.
+pub fn key_pressure(time: u32, key: i16, channel: i16, note_id: i32, value: f64) -> Option<Norm> {
+    let note_id = note_id.max(-1);
+    if key < 0 && note_id < 0 {
         return None;
     }
     Some(Norm {
         kind: PRESSURE,
         time,
-        id: i32::from(key),
-        chan: i32::from(channel.max(0)),
+        id: if key < 0 { -1 } else { i32::from(key) },
+        chan: if note_id >= 0 && channel < 0 {
+            -1
+        } else {
+            i32::from(channel.max(0))
+        },
         value: value.clamp(0.0, 1.0),
-        note_id: -1,
+        note_id,
     })
 }
 
@@ -148,14 +157,25 @@ const FREE: IdSlot = IdSlot {
 /// channel `-1`). A note off or choke like that is rewritten here to the key and channel of its
 /// note on, and dropped if the id is unknown (a note this plugin never heard begin, or one
 /// already ended): it must not become "every note". Only a true wildcard (id and key `-1`) stays
-/// "all notes". An entry goes when its note ends (by its id, or by a key, or a wildcard, that
-/// covers it).
+/// "all notes". When the id is known, a key or channel of `-1` is filled from the table, and an
+/// event whose key or channel conflicts with the table is dropped (in CLAP all the fields must
+/// match). A pressure note expression addressed by id is resolved the same way, and does not end
+/// the note.
+///
+/// Limits, all of them by design:
+/// - Two notes on the same key and channel with different ids cannot be told apart by compiled
+///   code: an off becomes one for that key and channel, so **an id-only off releases every voice
+///   on that key**, and every table entry on it goes with it.
+/// - A choke is an off with velocity 0; it is handled like any off.
+/// - No `NOTE_END` is sent to the host when a note ends.
+/// - The port index of a note event is ignored.
 ///
 /// The table has a fixed capacity ([`NOTE_ID_CAP`]), allocated once with the instance at
 /// activate; the audio thread never allocates. **When it is full, a new note on overwrites the
 /// oldest entry** (the longest-held note): a later id-only off for *that* note is then dropped
 /// and its voice is released only by an off with a key, an "all notes" off or the plugin's own
-/// envelope. This needs more than [`NOTE_ID_CAP`] notes with ids held at once.
+/// envelope, so the note can hang until an all-notes off. This needs more than [`NOTE_ID_CAP`]
+/// notes with ids held at once.
 pub struct NoteIds {
     slots: Box<[IdSlot]>,
     clock: u64,
@@ -200,18 +220,42 @@ impl NoteIds {
                 }
                 Some(e)
             }
-            NOTE_OFF if e.note_id >= 0 => {
-                let found = self.take(e.note_id);
-                if e.id < 0 {
-                    // by its id alone
-                    let (key, chan) = found?;
-                    e.id = key;
-                    e.chan = chan;
+            PRESSURE if e.note_id >= 0 => {
+                // by its id: the note stays
+                match self.find(e.note_id) {
+                    Some(i) => {
+                        let (key, chan) = (self.slots[i].key, self.slots[i].chan);
+                        if (e.id >= 0 && e.id != key) || (e.chan >= 0 && e.chan != chan) {
+                            return None;
+                        }
+                        e.id = key;
+                        e.chan = chan;
+                        Some(e)
+                    }
+                    None if e.id >= 0 => {
+                        e.chan = e.chan.max(0);
+                        Some(e)
+                    }
+                    None => None,
                 }
-                Some(e)
             }
             NOTE_OFF => {
-                // no id: it ends the notes it names, by key and channel (`-1` is every one)
+                if e.note_id >= 0 {
+                    match self.find(e.note_id) {
+                        Some(i) => {
+                            let (key, chan) = (self.slots[i].key, self.slots[i].chan);
+                            if (e.id >= 0 && e.id != key) || (e.chan >= 0 && e.chan != chan) {
+                                return None;
+                            }
+                            e.id = key;
+                            e.chan = chan;
+                        }
+                        // an unknown id with no key is no note this plugin knows
+                        None if e.id < 0 => return None,
+                        None => {}
+                    }
+                }
+                // it ends the notes it names, by key and channel (`-1` is every one)
                 for s in self.slots.iter_mut() {
                     if s.id >= 0 && (e.id < 0 || s.key == e.id) && (e.chan < 0 || s.chan == e.chan)
                     {
@@ -246,11 +290,8 @@ impl NoteIds {
         self.slots[pick] = IdSlot { id, key, chan, seq };
     }
 
-    fn take(&mut self, id: i32) -> Option<(i32, i32)> {
-        let s = self.slots.iter_mut().find(|s| s.id == id)?;
-        let out = (s.key, s.chan);
-        *s = FREE;
-        Some(out)
+    fn find(&self, id: i32) -> Option<usize> {
+        self.slots.iter().position(|s| s.id == id)
     }
 }
 
@@ -346,9 +387,57 @@ mod tests {
         assert_eq!(t.len(), 1, "its entry went");
         assert_eq!(t.resolve(off(11, -1, -1)), None, "ended already: dropped");
         assert_eq!(t.resolve(off(99, -1, -1)), None, "unknown: dropped");
-        let r = t.resolve(off(10, -1, 5)).expect("known");
-        assert_eq!((r.id, r.chan), (60, 1), "the note on's channel is the one");
+        assert_eq!(
+            t.resolve(off(10, -1, 5)),
+            None,
+            "a channel that conflicts with the note on's: dropped"
+        );
+        assert_eq!(t.len(), 1, "and the note is still there");
+        assert_eq!(t.resolve(off(10, 61, -1)), None, "a conflicting key too");
+        let r = t
+            .resolve(off(10, 60, -1))
+            .expect("key given, channel filled");
+        assert_eq!((r.id, r.chan), (60, 1));
         assert!(t.is_empty());
+        t.resolve(on(20, 62, 3));
+        let r = t
+            .resolve(off(20, -1, 3))
+            .expect("channel given, key filled");
+        assert_eq!((r.id, r.chan), (62, 3));
+        assert_eq!(t.resolve(off(21, -1, 3)), None, "unknown id, no key");
+    }
+
+    #[test]
+    fn an_off_forgets_every_entry_on_its_key_and_an_off_with_another_id_leaks_none() {
+        let mut t = NoteIds::new();
+        t.resolve(on(1, 60, 0));
+        t.resolve(on(2, 60, 0));
+        t.resolve(off(1, -1, -1));
+        assert!(t.is_empty(), "the off released every voice on the key");
+        t.resolve(on(3, 60, 0));
+        assert_eq!(
+            t.resolve(off(2, -1, -1)),
+            None,
+            "the id 2 is spent: it must not cut note 3"
+        );
+        assert_eq!(t.len(), 1);
+        // an off with a key and an id that its note on did not have still forgets the entry
+        t.resolve(off(77, 60, 0)).expect("a key is given");
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn a_pressure_by_id_is_resolved_and_leaves_the_note() {
+        let mut t = NoteIds::new();
+        t.resolve(on(4, 62, 1));
+        let p = key_pressure(5, -1, -1, 4, 0.5).expect("addressed by id");
+        let r = t.resolve(p).expect("known");
+        assert_eq!((r.kind, r.id, r.chan, r.value), (PRESSURE, 62, 1, 0.5));
+        assert_eq!(t.len(), 1, "a pressure does not end the note");
+        assert_eq!(t.resolve(key_pressure(5, -1, -1, 9, 0.5).unwrap()), None);
+        assert_eq!(t.resolve(key_pressure(5, 61, -1, 4, 0.5).unwrap()), None);
+        assert_eq!(t.resolve(key_pressure(5, -1, 0, 4, 0.5).unwrap()), None);
+        assert_eq!(key_pressure(5, -1, 0, -1, 0.5), None, "no key, no id");
     }
 
     #[test]
@@ -433,9 +522,9 @@ mod tests {
             (poly.kind, poly.id, poly.chan, poly.value),
             (PRESSURE, 61, 1, 1.0)
         );
-        let k = key_pressure(4, 60, -1, 1.5).unwrap();
+        let k = key_pressure(4, 60, -1, -1, 1.5).unwrap();
         assert_eq!((k.kind, k.id, k.chan, k.value), (PRESSURE, 60, 0, 1.0));
-        assert_eq!(key_pressure(4, -1, 0, 0.5), None);
+        assert_eq!(key_pressure(4, -1, 0, -1, 0.5), None);
         assert_eq!(
             midi(0, [0xC0, 5, 0]),
             None,
