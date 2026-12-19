@@ -71,8 +71,24 @@ fn the_main_thread_cannot_use_the_processors_slot_or_ring_end_while_it_is_active
         }
         assert_eq!(r.allocs, 0, "activation {k}: the audio thread allocated");
     }
-    // the holds went with the activations: a tick between them (nothing active) works
+    // the holds went with the activations: tick 6, with nothing active, pushes to and pops from
+    // the processor's own ring on the main thread, and then publishes a table of 0.5. A failing
+    // tick is logged once per activation (and already was), so it is seen in a last activation:
+    // the 0.5 table plays only if the push and the pop succeeded.
     tick(&mut inst, timer);
+    let r = run_with_main(&mut inst, 3, &|_| vec![], true, &mut |_, gate| {
+        for b in 0..3 {
+            gate.allow(b + 1);
+            gate.wait_done(b + 1);
+        }
+    });
+    for b in 1..3 {
+        assert!(
+            near(r.out[b * BLOCK], 0.5),
+            "block {b}: the table of tick 6 did not play: {}",
+            r.out[b * BLOCK]
+        );
+    }
     let lines = logs.0.lock().unwrap().clone();
     assert!(
         !lines.iter().any(|l| l.contains("the stashed")),

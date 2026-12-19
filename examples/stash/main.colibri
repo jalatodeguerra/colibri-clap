@@ -10,7 +10,10 @@
 // know which end the processor uses, so it holds both, and tick 4 (`try_pop_or`) and tick 5
 // (`try_push_from`) on that ring must fail "in use" too. Before it
 // tries, every tick publishes a table (all samples 0.25) and sends its number, which the
-// processor plays: the left channel is the table, the right one `0.01 * tick`.
+// processor plays: the left channel is the table, the right one `0.01 * tick` (sent back through
+// the processor's own ring). Tick 6, with nothing active, pushes to and pops from that ring and then
+// publishes a table of 0.5 (a failure is logged only once per activation, so the test sees it
+// as that table not playing in a last activation): the holds are released at deactivate.
 import clap
 
 const TABLE_LEN = 64
@@ -76,6 +79,19 @@ impl clap.Plugin for StashPlugin {
             let r = STASH_OWN[STASH_OWN.len() - 1]
             let pushed = r.try_push_from(1.0)
             assert(!pushed, "the stashed own ring was pushed from the main thread")
+        } else if self.ticks == 6 {
+            // nothing is active: the holds went with the last deactivate. A failing check ends the
+            // tick here, so the table of 0.5 is published only if both succeeded.
+            let r = STASH_OWN[STASH_OWN.len() - 1]
+            let pushed = r.try_push_from(1.0)
+            assert(pushed, "the stashed own ring refused a push with nothing active")
+            let v = r.try_pop_or(-1.0)
+            assert(v >= 0.0, "the stashed own ring refused a pop with nothing active: {v}")
+            let marked: List[f32] = []
+            for i in 0..TABLE_LEN {
+                marked.push(f32(0.5))
+            }
+            self.table.expect("on_main ran").publish(marked).expect("publish")
         }
     }
 }
@@ -118,7 +134,9 @@ impl clap.Processor for StashProc {
         let len = t.len()
         let l = io.output(0)
         let r = io.output(1)
-        let side = f32(self.tick * 0.01)
+        // the right channel plays what came back through the own ring: a pop that failed on a
+        // held ring would show as -0.01 here instead of `0.01 * tick`
+        let side = f32(echoed * 0.01)
         for i in 0..io.frames() {
             if len > 0 {
                 l[i] = t[i % len]
