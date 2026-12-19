@@ -77,6 +77,35 @@ fn a_note_sounds_while_held_and_dies_away_after_the_release() {
 }
 
 #[test]
+fn a_note_off_or_choke_for_every_note_releases_every_voice() {
+    let Some(path) = synth_clap() else { return };
+    let (entry, id) = load(&path, ID);
+    for choke in [false, true] {
+        let mut inst = instance(&entry, &id);
+        let r = run_in(&mut inst, 50, &|b| match b {
+            0 => vec![In::Param(0, DECAY, 0.1)],
+            2 => vec![
+                In::NoteOn(0, 60, 1.0),
+                In::NoteOn(0, 64, 1.0),
+                In::NoteOn(0, 67, 1.0),
+            ],
+            20 if choke => vec![In::NoteChokeAll(0)],
+            20 => vec![In::NoteOffAll(0)],
+            _ => vec![],
+        });
+        let block = |b: usize| &r.out[b * BLOCK..(b + 1) * BLOCK];
+        assert!(peak(block(19)) > 0.1, "the chord holds (choke: {choke})");
+        for b in 32..50 {
+            assert_eq!(
+                peak(block(b)),
+                0.0,
+                "block {b}: a voice is stuck (choke: {choke})"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_note_on_at_a_frame_is_silent_before_it_and_sounds_from_it() {
     let Some(path) = synth_clap() else { return };
     let (entry, id) = load(&path, ID);

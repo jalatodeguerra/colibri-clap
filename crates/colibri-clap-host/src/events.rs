@@ -54,17 +54,27 @@ impl Norm {
     };
 }
 
-/// A note event of CLAP: `key` and `channel` are `-1` for "any", which a note event does not
-/// mean (the event is dropped for a key, and the channel becomes 0).
+/// A note event of CLAP: `key` and `channel` are `-1` for "any" (a wildcard).
+///
+/// A `NOTE_ON` is for one key: a wildcard key is no note and is dropped, and a wildcard channel
+/// is channel 0. A `NOTE_OFF` (which a note choke also becomes) may be for every note: its key
+/// stays `-1` for "all the keys" and its channel stays `-1` for "all the channels", so that a
+/// host's "all notes off" (or a note ended by its id alone) is not lost and does not leave a
+/// voice sounding.
 pub fn note(kind: u8, time: u32, key: i16, channel: i16, velocity: f64) -> Option<Norm> {
-    if key < 0 {
+    if key < 0 && kind != NOTE_OFF {
         return None;
     }
+    let wildcard = |v: i16| if v < 0 { -1 } else { i32::from(v) };
     Some(Norm {
         kind,
         time,
-        id: i32::from(key),
-        chan: i32::from(channel.max(0)),
+        id: wildcard(key),
+        chan: if kind == NOTE_OFF {
+            wildcard(channel)
+        } else {
+            i32::from(channel.max(0))
+        },
         value: velocity.clamp(0.0, 1.0),
     })
 }
@@ -149,7 +159,21 @@ mod tests {
             None,
             "a wildcard key is no note"
         );
-        assert_eq!(note(NOTE_OFF, 0, 5, -1, 2.0).unwrap().chan, 0);
+        assert_eq!(
+            note(NOTE_ON, 0, 5, -1, 2.0).unwrap().chan,
+            0,
+            "a note on for any channel is channel 0"
+        );
+        // a note off keeps its wildcards: all the keys, all the channels
+        let all = note(NOTE_OFF, 3, -1, -1, 0.0).unwrap();
+        assert_eq!(
+            (all.kind, all.time, all.id, all.chan),
+            (NOTE_OFF, 3, -1, -1)
+        );
+        let one_channel = note(NOTE_OFF, 0, -1, 2, 0.0).unwrap();
+        assert_eq!((one_channel.id, one_channel.chan), (-1, 2));
+        let one_key = note(NOTE_OFF, 0, 60, -1, 0.5).unwrap();
+        assert_eq!((one_key.id, one_key.chan), (60, -1));
         assert_eq!(
             note(NOTE_OFF, 0, 5, 0, 2.0).unwrap().value,
             1.0,

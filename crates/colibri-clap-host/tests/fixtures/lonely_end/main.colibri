@@ -1,0 +1,28 @@
+// A plugin whose processor takes the end of a ring that the main thread never asked for: `make`
+// returns a processor, and the host's check of the ends after it fails.
+import clap
+
+class Fixture {}
+
+impl clap.Plugin for Fixture {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor { id: "dev.colibri.fixture", name: "Fixture", vendor: "colibri-clap", features: ["audio-effect"] }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] => []
+}
+
+class Proc {
+    rx: Ring[float]
+}
+
+impl clap.Processor for Proc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int => clap.CONTINUE
+}
+
+fn make(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor => Proc { rx: link.ring_float("lonely", 4, clap.CONSUMER) }
+
+fn main() {
+    clap.export(Fixture {}, make)
+}

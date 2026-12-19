@@ -6,9 +6,17 @@
 //! `link.ring_float(name, capacity, clap.PRODUCER)`. It records the claim of the main side (any
 //! call outside the processor's constructor) and the claim of the audio side (calls made while
 //! `make` runs, [`Channels::begin_make`] to [`Channels::end_make`]) and refuses a pair that is
-//! not one producer and one consumer. That is a check of how the ends were *asked for*; it
-//! cannot see which operations the code then calls on the handle (the core type is the same for
-//! both ends), which stays the plugin's convention.
+//! not one producer and one consumer.
+//!
+//! **Handles.** Only the processor gets the core `Ring[T]` and `BufferSlot[T]`, and only inside
+//! `make` ([`Channels::ring`], [`Channels::slot`]). The main side gets wrappers (`ProducerFloat`,
+//! `ConsumerInt`, `SlotWriterF32`, ... in the crate root) that hold the same ring or slot and
+//! offer only the operations of the end it claimed ([`Channels::main_ring`],
+//! [`Channels::main_slot`]). The core's own checks keep a `latch` out of `@realtime` code but not
+//! out of main-thread code, and compiled code takes no per-end lock: a `latch` or a `pop` run
+//! by the main thread on a handle the processor also uses would race the audio thread (free the
+//! buffer the compiled code reads, tear a ring's element). A wrapper cannot be stored in the
+//! processor either: the activation walk refuses every host object.
 //!
 //! **Slots.** The link keeps every `BufferSlot` it made, so that the host can latch the ones the
 //! processor asked for before each block (the activation walk of the core knows them, but its
@@ -17,7 +25,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use colibri_runtime::{AtomicScalar, BufferSlot, Ring, Sample};
@@ -94,7 +102,9 @@ struct SlotEntry {
 /// The rings and slots of one link.
 #[derive(Default)]
 pub struct Channels {
-    rings: RefCell<HashMap<String, RingEntry>>,
+    /// Sorted by name: the checks of the ends visit the rings in a fixed order, so the same
+    /// plugin always reports the same ring first.
+    rings: RefCell<BTreeMap<String, RingEntry>>,
     slots: RefCell<Vec<(String, SlotEntry)>>,
     in_make: Cell<bool>,
     /// The first slot asks the host for a timer so that what the audio side gives back is freed.
@@ -163,8 +173,32 @@ impl Channels {
         self.wants_timer.get()
     }
 
-    /// `Link::ring_*`.
+    /// `Link::ring_*`: the processor's end, inside `make` only.
     pub(crate) fn ring<T: AtomicScalar>(&self, name: &str, capacity: i64, end: i64) -> Ring<T> {
+        if self.side() != Side::Audio {
+            fail(format!(
+                "ring `{name}`: `link.ring_*` gives the processor its end of a ring, in the processor's constructor; the main thread asks for its end with `link.producer_*` or `link.consumer_*`"
+            ));
+        }
+        self.claim_ring(name, capacity, end)
+    }
+
+    /// `Link::producer_*` and `consumer_*`: the main side's end, outside `make`.
+    pub(crate) fn main_ring<T: AtomicScalar>(
+        &self,
+        name: &str,
+        capacity: i64,
+        end: i64,
+    ) -> Ring<T> {
+        if self.side() != Side::Main {
+            fail(format!(
+                "ring `{name}`: `link.producer_*` and `link.consumer_*` are the main thread's ends (`on_main`, `tick`); the processor's constructor asks for its end with `link.ring_*`"
+            ));
+        }
+        self.claim_ring(name, capacity, end)
+    }
+
+    fn claim_ring<T: AtomicScalar>(&self, name: &str, capacity: i64, end: i64) -> Ring<T> {
         if end != PRODUCER && end != CONSUMER {
             fail(format!(
                 "ring `{name}`: the end is `clap.PRODUCER` or `clap.CONSUMER`, found {end}"
@@ -235,8 +269,27 @@ impl Channels {
             .clone()
     }
 
-    /// `Link::slot_*`.
+    /// `Link::slot_*`: the processor's slot, inside `make` only.
     pub(crate) fn slot<T: Sample + Send + Sync>(&self, name: &str) -> BufferSlot<T> {
+        if self.side() != Side::Audio {
+            fail(format!(
+                "buffer slot `{name}`: `link.slot_*` gives the processor the slot, in the processor's constructor; the main thread publishes through `link.slot_writer_*`"
+            ));
+        }
+        self.claim_slot(name)
+    }
+
+    /// `Link::slot_writer_*`: the main side's slot, outside `make`.
+    pub(crate) fn main_slot<T: Sample + Send + Sync>(&self, name: &str) -> BufferSlot<T> {
+        if self.side() != Side::Main {
+            fail(format!(
+                "buffer slot `{name}`: `link.slot_writer_*` is the main thread's (`on_main`, `tick`); the processor's constructor asks for the slot with `link.slot_*`"
+            ));
+        }
+        self.claim_slot(name)
+    }
+
+    fn claim_slot<T: Sample + Send + Sync>(&self, name: &str) -> BufferSlot<T> {
         let side = self.side();
         let kind: &'static str = std::any::type_name::<T>();
         let mut slots = self.slots.borrow_mut();
@@ -291,14 +344,14 @@ mod tests {
     #[test]
     fn the_same_name_is_the_same_ring_with_the_ends_on_two_sides() {
         let c = Channels::default();
-        let tx = c.ring::<f64>("q", 4, PRODUCER);
+        let tx = c.main_ring::<f64>("q", 4, PRODUCER);
         c.begin_make();
         let rx = c.ring::<f64>("q", 4, CONSUMER);
         assert_eq!(c.end_make(), Ok(()));
         assert_eq!(tx.try_push(1.5), Ok(true));
         assert_eq!(rx.try_pop(), Ok(Some(1.5)));
         // the main side asks again, for the same end
-        let again = c.ring::<f64>("q", 4, PRODUCER);
+        let again = c.main_ring::<f64>("q", 4, PRODUCER);
         assert_eq!(again.try_push(2.5), Ok(true));
         assert_eq!(rx.try_pop(), Ok(Some(2.5)));
     }
@@ -306,17 +359,17 @@ mod tests {
     #[test]
     fn an_end_on_both_sides_a_second_end_and_other_shapes_are_refused() {
         let c = Channels::default();
-        c.ring::<i64>("q", 4, PRODUCER);
+        c.main_ring::<i64>("q", 4, PRODUCER);
         let t = panic_text(std::panic::AssertUnwindSafe(|| {
-            c.ring::<i64>("q", 4, CONSUMER);
+            c.main_ring::<i64>("q", 4, CONSUMER);
         }));
         assert!(t.contains("holds the producer end already"), "{t}");
         let t = panic_text(std::panic::AssertUnwindSafe(|| {
-            c.ring::<f64>("q", 4, PRODUCER);
+            c.main_ring::<f64>("q", 4, PRODUCER);
         }));
         assert!(t.contains("Ring[int]"), "{t}");
         let t = panic_text(std::panic::AssertUnwindSafe(|| {
-            c.ring::<i64>("q", 8, PRODUCER);
+            c.main_ring::<i64>("q", 8, PRODUCER);
         }));
         assert!(t.contains("capacity 4"), "{t}");
         c.begin_make();
@@ -341,6 +394,30 @@ mod tests {
     }
 
     #[test]
+    fn each_side_asks_in_its_own_place_with_its_own_call() {
+        let c = Channels::default();
+        // the core handle is the processor's: not outside `make`
+        let t = panic_text(std::panic::AssertUnwindSafe(|| {
+            c.ring::<f64>("q", 4, PRODUCER);
+        }));
+        assert!(t.contains("producer_*"), "{t}");
+        let t = panic_text(std::panic::AssertUnwindSafe(|| {
+            c.slot::<f32>("s");
+        }));
+        assert!(t.contains("slot_writer_*"), "{t}");
+        // and the main side's call is not the processor's
+        c.begin_make();
+        let t = panic_text(std::panic::AssertUnwindSafe(|| {
+            c.main_ring::<f64>("q", 4, PRODUCER);
+        }));
+        assert!(t.contains("link.ring_*"), "{t}");
+        let t = panic_text(std::panic::AssertUnwindSafe(|| {
+            c.main_slot::<f32>("s");
+        }));
+        assert!(t.contains("link.slot_*"), "{t}");
+    }
+
+    #[test]
     fn a_processor_end_with_no_main_end_is_an_error_at_the_end_of_make() {
         let c = Channels::default();
         c.begin_make();
@@ -349,15 +426,28 @@ mod tests {
         assert!(e.contains("`lonely`"), "{e}");
         // a main end with no processor end is fine
         let c = Channels::default();
-        c.ring::<bool>("main_only", 2, PRODUCER);
+        c.main_ring::<bool>("main_only", 2, PRODUCER);
         c.begin_make();
         assert_eq!(c.end_make(), Ok(()));
     }
 
     #[test]
+    fn the_first_unmatched_end_reported_is_the_first_by_name() {
+        for _ in 0..8 {
+            let c = Channels::default();
+            c.begin_make();
+            for name in ["m", "z", "b", "k", "a"] {
+                c.ring::<bool>(name, 2, CONSUMER);
+            }
+            let e = c.end_make().unwrap_err();
+            assert!(e.contains("`a`"), "{e}");
+        }
+    }
+
+    #[test]
     fn a_new_make_forgets_the_processors_ends() {
         let c = Channels::default();
-        c.ring::<f64>("q", 4, PRODUCER);
+        c.main_ring::<f64>("q", 4, PRODUCER);
         for _ in 0..2 {
             c.begin_make();
             c.ring::<f64>("q", 4, CONSUMER);
@@ -368,7 +458,7 @@ mod tests {
     #[test]
     fn slots_are_shared_by_name_latched_when_the_processor_asked_and_collected() {
         let c = Channels::default();
-        let main = c.slot::<f32>("wave");
+        let main = c.main_slot::<f32>("wave");
         assert!(c.wants_timer());
         assert_eq!(c.audio_slots().len(), 0);
         c.begin_make();
@@ -385,7 +475,7 @@ mod tests {
         assert_eq!(audio.current(), Ok(vec![1.0]));
         c.collect();
         let t = panic_text(std::panic::AssertUnwindSafe(|| {
-            c.slot::<f64>("wave");
+            c.main_slot::<f64>("wave");
         }));
         assert!(t.contains("buffers"), "{t}");
     }

@@ -1,5 +1,7 @@
 // A plugin that tests what the main thread and the audio code share: a wavetable that the main
-// thread publishes through a `BufferSlot`, and values it sends through a `Ring`. Every tick of
+// thread publishes through a buffer slot, and values it sends through a ring. The main thread
+// holds a `SlotWriterF32` (it can publish and collect, not latch or read) and a `ProducerFloat`
+// (it can push, not pop); only the processor, in `make`, gets the core `BufferSlot` and `Ring`. Every tick of
 // the host's timer the plugin makes a new table (all its samples `0.1 * tick`) and sends the tick
 // number; the processor plays the table scaled by the Level parameter on the left channel, and
 // `0.01 * tick` on the right one. The parameter is read once per part of the block, and the plugin
@@ -14,8 +16,8 @@ const DRAIN = 16                     // the ring's capacity, a literal bound for
 
 // ---- main thread ----
 class WavePlugin {
-    table: BufferSlot[f32]? = none
-    ticks_tx: Ring[float]? = none
+    table: clap.SlotWriterF32? = none
+    ticks_tx: clap.ProducerFloat? = none
     ticks: int = 0
 }
 
@@ -39,18 +41,18 @@ impl clap.Plugin for WavePlugin {
     fn split_blocks_at_params(self) -> int => clap.DEFAULT_MIN_CHUNK
 
     fn on_main(self, link: clap.Link) {
-        self.table = some(link.slot_f32("table"))
-        self.ticks_tx = some(link.ring_float("ticks", RING_CAP, clap.PRODUCER))
+        self.table = some(link.slot_writer_f32("table"))
+        self.ticks_tx = some(link.producer_float("ticks", RING_CAP))
         link.start_timer(20)
     }
 
     fn tick(self) {
         self.ticks += 1
-        let t = Buffer[f32](TABLE_LEN)
+        let t: List[f32] = []
         for i in 0..TABLE_LEN {
-            t[i] = f32(0.1 * float(self.ticks))
+            t.push(f32(0.1 * float(self.ticks)))
         }
-        self.table.expect("on_main ran").publish(t)
+        self.table.expect("on_main ran").publish(t).expect("publish")
         // a full ring drops the tick: the processor is not running
         self.ticks_tx.expect("on_main ran").try_push_from(float(self.ticks))
     }
@@ -142,8 +144,17 @@ test "the processor's end must meet a main-thread end" {
 
 test "the main side may ask for its end of a ring again and gets the same ring" {
     let link = clap.test_link(1)
-    let a = link.ring_float("x", 4, clap.PRODUCER)
-    let b = link.ring_float("x", 4, clap.PRODUCER)
+    let a = link.producer_float("x", 4)
+    let b = link.producer_float("x", 4)
     assert(a.try_push_from(1.0), "pushes")
-    assert_eq(b.try_pop_or(-1.0), 1.0)
+    assert_eq(b.len(), 1)
+    assert_eq(a.capacity(), 4)
+}
+
+test "the main side may take the consumer end of a ring too" {
+    let link = clap.test_link(1)
+    let tx = link.producer_float("x", 4)
+    let rx = link.consumer_float("y", 4)
+    assert_eq(rx.try_pop_or(-1.0), -1.0)
+    assert(tx.try_push_from(2.0), "pushes")
 }

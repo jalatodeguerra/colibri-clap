@@ -22,8 +22,16 @@ use std::sync::Arc;
 use colibri::{Atomic, BufferSlot, Bytes, NumBuffer, ParamValues, Ring, Slice, SliceMut};
 use colibri_runtime as colibri;
 
+use channels::{CONSUMER, PRODUCER};
+
 pub mod channels;
+pub mod ends;
 pub mod state;
+
+pub use ends::{
+    ConsumerBool, ConsumerFloat, ConsumerInt, ProducerBool, ProducerFloat, ProducerInt,
+    SlotWriterF32, SlotWriterFloat, SlotWriterI32, SlotWriterInt, SlotWriterU8,
+};
 
 /// Bits of `AudioIO::transport_flags`: what the host told us of the transport for this block.
 pub mod transport {
@@ -413,13 +421,15 @@ impl Events {
         self.time[self.at(i)]
     }
 
-    /// The key of a note event.
+    /// The key of a note event. A `NOTE_OFF` with key `-1` means every note of its channel
+    /// (every channel if `channel(i)` is `-1` too): an "all notes off", or a note ended by its
+    /// id alone. A `NOTE_ON` always has a key.
     #[colibri(io = "event_id")]
     pub fn key(&self, i: i64) -> i64 {
         self.id[self.at(i)]
     }
 
-    /// The MIDI channel of event `i`.
+    /// The MIDI channel of event `i`; `-1` for a `NOTE_OFF` that is for every channel.
     #[colibri(io = "event_chan")]
     pub fn channel(&self, i: i64) -> i64 {
         self.chan[self.at(i)]
@@ -486,10 +496,32 @@ pub struct LinkShared {
     log: RefCell<Vec<String>>,
     restart: Cell<bool>,
     timer_ms: Cell<Option<u32>>,
+    hosted: Cell<bool>,
     pub(crate) channels: channels::Channels,
 }
 
 impl LinkShared {
+    /// The link belongs to a plugin instance of the host layer (`Program::new` says so). Its
+    /// `test_*` methods are then refused: they act as the host does (latch the slots the
+    /// processor reads, claim ring ends as the processor), and run by plugin code on the main
+    /// thread while the audio runs they would free a buffer the compiled code reads.
+    pub fn set_hosted(&self) {
+        self.hosted.set(true);
+    }
+
+    /// Whether [`LinkShared::set_hosted`] was called.
+    pub fn is_hosted(&self) -> bool {
+        self.hosted.get()
+    }
+
+    fn require_test_link(&self, what: &str) {
+        if self.hosted.get() {
+            panic!(
+                "`link.{what}` is for tests: this link belongs to a running plugin, whose host makes the processor and latches its slots"
+            );
+        }
+    }
+
     /// The log lines since the last call.
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut self.log.borrow_mut())
@@ -566,20 +598,24 @@ impl Link {
 #[colibri::export]
 impl Link {
     /// Starts the processor's constructor, for tests: the rings and slots asked for until
-    /// `test_end_make` are the processor's (the host does this around `make`).
+    /// `test_end_make` are the processor's (the host does this around `make`). A link of a
+    /// running plugin refuses it.
     pub fn test_begin_make(&self) {
+        self.shared.require_test_link("test_begin_make");
         self.shared.begin_make();
     }
 
     /// Ends the processor's constructor, for tests: the host's checks of the ends the processor
-    /// holds.
+    /// holds. A link of a running plugin refuses it.
     pub fn test_end_make(&self) -> Result<(), String> {
+        self.shared.require_test_link("test_end_make");
         self.shared.end_make()
     }
 
     /// Latches every buffer slot the processor asked for, as the host does before each block
-    /// (for tests), and collects what was given back.
+    /// (for tests), and collects what was given back. A link of a running plugin refuses it.
     pub fn test_latch(&self) {
+        self.shared.require_test_link("test_latch");
         for s in self.shared.audio_slots() {
             s.latch();
         }
@@ -623,8 +659,10 @@ impl Link {
 
     /// Asks the host for a timer of `period_ms` milliseconds (at least 10): `Plugin.tick` runs
     /// on the main thread at every tick, and the buffer slots of the link are collected. The
-    /// first request of an instance is the one that counts. A host without the timer extension
-    /// has no timer: `tick` does not run then.
+    /// first request of an instance is the one that counts. A buffer slot asks for a default
+    /// timer of 100 ms; a request made after the host registered that one replaces it (the host
+    /// layer registers the timer again with the requested period). A host without the timer
+    /// extension (or that refuses the period) has no timer: `tick` does not run then.
     pub fn start_timer(&self, period_ms: i64) {
         let ms = u32::try_from(period_ms.clamp(10, 60_000)).unwrap_or(10);
         if self.shared.timer_ms.get().is_none() {
@@ -632,12 +670,14 @@ impl Link {
         }
     }
 
-    /// The ring called `name` of floats, made with room for `capacity` elements (a power of two)
-    /// the first time and the same ring every time after. `end` is the end *this caller* holds:
-    /// `clap.PRODUCER` (it pushes) or `clap.CONSUMER` (it pops). A ring has one of each: the
-    /// main-thread code (`on_main`, `tick`) holds one, the processor's constructor (`make`) takes
-    /// the other and keeps the handle in a field. Taking an end twice, one end on both sides, a
-    /// different capacity or type, and a processor end with no main-thread end are errors.
+    /// The processor's end of the ring called `name` of floats, made with room for `capacity`
+    /// elements (a power of two) the first time and the same ring every time after. Only in the
+    /// processor's constructor (`make`), which keeps the `Ring[float]` in a field: `end` is the
+    /// end the processor holds, `clap.PRODUCER` (it pushes) or `clap.CONSUMER` (it pops). The
+    /// main-thread code (`on_main`, `tick`) takes the other end with `producer_float` or
+    /// `consumer_float`, which give it a handle that can only do that end's operations. Taking an
+    /// end twice, one end on both sides, a different capacity or type, and a processor end with
+    /// no main-thread end are errors.
     pub fn ring_float(&self, name: &str, capacity: i64, end: i64) -> Ring<f64> {
         self.shared.channels.ring(name, capacity, end)
     }
@@ -652,11 +692,47 @@ impl Link {
         self.shared.channels.ring(name, capacity, end)
     }
 
-    /// The buffer slot called `name` for `f32` buffers: the same slot for every call with that
-    /// name. The main-thread code makes a buffer and `publish`es it, the processor (which asked
-    /// for the slot in `make`) reads `current()` and `swapped()`. The host latches the slot once
-    /// before each block and collects the buffers it gave back on the timer. A slot the
-    /// processor asks for needs the main side to have asked for it too.
+    /// The main thread's producer end of the ring `name` of floats (made with room for
+    /// `capacity` elements, a power of two, the first time): it pushes, the processor's
+    /// constructor takes the consumer end with `ring_float(name, capacity, clap.CONSUMER)`. Not
+    /// in the processor's constructor.
+    pub fn producer_float(&self, name: &str, capacity: i64) -> ProducerFloat {
+        ProducerFloat::new(self.shared.channels.main_ring(name, capacity, PRODUCER))
+    }
+
+    /// As `producer_float`, for ints.
+    pub fn producer_int(&self, name: &str, capacity: i64) -> ProducerInt {
+        ProducerInt::new(self.shared.channels.main_ring(name, capacity, PRODUCER))
+    }
+
+    /// As `producer_float`, for bools.
+    pub fn producer_bool(&self, name: &str, capacity: i64) -> ProducerBool {
+        ProducerBool::new(self.shared.channels.main_ring(name, capacity, PRODUCER))
+    }
+
+    /// The main thread's consumer end of the ring `name` of floats: it pops, the processor's
+    /// constructor takes the producer end with `ring_float(name, capacity, clap.PRODUCER)`. Not
+    /// in the processor's constructor.
+    pub fn consumer_float(&self, name: &str, capacity: i64) -> ConsumerFloat {
+        ConsumerFloat::new(self.shared.channels.main_ring(name, capacity, CONSUMER))
+    }
+
+    /// As `consumer_float`, for ints.
+    pub fn consumer_int(&self, name: &str, capacity: i64) -> ConsumerInt {
+        ConsumerInt::new(self.shared.channels.main_ring(name, capacity, CONSUMER))
+    }
+
+    /// As `consumer_float`, for bools.
+    pub fn consumer_bool(&self, name: &str, capacity: i64) -> ConsumerBool {
+        ConsumerBool::new(self.shared.channels.main_ring(name, capacity, CONSUMER))
+    }
+
+    /// The processor's handle of the buffer slot called `name` for `f32` buffers: the same slot
+    /// for every call with that name. Only in the processor's constructor (`make`), which keeps
+    /// the `BufferSlot[f32]` in a field and reads `current()` and `swapped()` in `process`. The
+    /// host latches the slot once before each block and collects the buffers it gave back on the
+    /// timer. The main thread publishes through `slot_writer_f32` (a slot the processor asks
+    /// for needs the main side to have asked for it too).
     pub fn slot_f32(&self, name: &str) -> BufferSlot<f32> {
         self.shared.channels.slot(name)
     }
@@ -679,6 +755,33 @@ impl Link {
     /// As `slot_f32`, for `u8` buffers.
     pub fn slot_u8(&self, name: &str) -> BufferSlot<u8> {
         self.shared.channels.slot(name)
+    }
+
+    /// The main thread's end of the buffer slot called `name` for `f32` buffers: it publishes
+    /// (a `List[f32]`, copied) and collects, and cannot latch or read. The first call makes the
+    /// slot, and the host asks for a timer to collect on. Not in the processor's constructor.
+    pub fn slot_writer_f32(&self, name: &str) -> SlotWriterF32 {
+        SlotWriterF32::new(self.shared.channels.main_slot(name))
+    }
+
+    /// As `slot_writer_f32`, for `float` (`f64`) buffers.
+    pub fn slot_writer_float(&self, name: &str) -> SlotWriterFloat {
+        SlotWriterFloat::new(self.shared.channels.main_slot(name))
+    }
+
+    /// As `slot_writer_f32`, for `i32` buffers.
+    pub fn slot_writer_i32(&self, name: &str) -> SlotWriterI32 {
+        SlotWriterI32::new(self.shared.channels.main_slot(name))
+    }
+
+    /// As `slot_writer_f32`, for `int` (`i64`) buffers.
+    pub fn slot_writer_int(&self, name: &str) -> SlotWriterInt {
+        SlotWriterInt::new(self.shared.channels.main_slot(name))
+    }
+
+    /// As `slot_writer_f32`, for `u8` buffers.
+    pub fn slot_writer_u8(&self, name: &str) -> SlotWriterU8 {
+        SlotWriterU8::new(self.shared.channels.main_slot(name))
     }
 }
 
@@ -809,6 +912,17 @@ fn clap_native(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_class::<AudioIO>()?;
     m.add_class::<Events>()?;
     m.add_class::<Link>()?;
+    m.add_class::<ProducerFloat>()?;
+    m.add_class::<ProducerInt>()?;
+    m.add_class::<ProducerBool>()?;
+    m.add_class::<ConsumerFloat>()?;
+    m.add_class::<ConsumerInt>()?;
+    m.add_class::<ConsumerBool>()?;
+    m.add_class::<SlotWriterF32>()?;
+    m.add_class::<SlotWriterFloat>()?;
+    m.add_class::<SlotWriterI32>()?;
+    m.add_class::<SlotWriterInt>()?;
+    m.add_class::<SlotWriterU8>()?;
     m.add_class::<ParamReader>()?;
     m.add_class::<ParamWriter>()?;
     m.add_fn(test_link::export)?;
@@ -819,4 +933,70 @@ fn clap_native(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_fn(state_to_params::export)?;
     m.add_fn(hand_over::export)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panic_text(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        let e = std::panic::catch_unwind(f).expect_err("it should refuse");
+        e.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_hosted_link_refuses_the_test_helpers_and_a_test_link_does_not() {
+        let link = test_link(1);
+        link.test_begin_make();
+        link.test_end_make().unwrap();
+        link.test_latch();
+        let hosted = test_link(1);
+        hosted.shared().set_hosted();
+        assert!(hosted.shared().is_hosted());
+        let link = std::panic::AssertUnwindSafe(&hosted);
+        for (what, run) in [
+            (
+                "test_begin_make",
+                (|l: &Link| l.test_begin_make()) as fn(&Link),
+            ),
+            ("test_end_make", |l| {
+                let _ = l.test_end_make();
+            }),
+            ("test_latch", |l| l.test_latch()),
+        ] {
+            let t = panic_text(|| run(&link));
+            assert!(
+                t.contains(what) && t.contains("belongs to a running plugin"),
+                "{what}: {t}"
+            );
+        }
+        // nothing of the processor's side was started by the refused calls
+        assert_eq!(hosted.shared().audio_slots().len(), 0);
+    }
+
+    #[test]
+    fn the_main_side_wrappers_do_one_end_each_and_share_the_ring_and_the_slot() {
+        let link = test_link(1);
+        let tx = link.producer_float("q", 4);
+        let slot = link.slot_writer_f32("wave");
+        link.test_begin_make();
+        let rx = link.ring_float("q", 4, CONSUMER);
+        let audio = link.slot_f32("wave");
+        link.test_end_make().unwrap();
+        assert!(tx.try_push_from(0.5));
+        assert_eq!((tx.len(), tx.capacity()), (1, 4));
+        assert_eq!(rx.try_pop(), Ok(Some(0.5)));
+        assert_eq!(slot.publish(vec![1.0, 2.0]), Ok(false));
+        link.test_latch();
+        assert_eq!(audio.current(), Ok(vec![1.0, 2.0]));
+        assert_eq!(slot.collect(), Ok(0));
+        // the main side cannot ask for the other end of its own ring
+        let t = panic_text(std::panic::AssertUnwindSafe(|| {
+            link.consumer_float("q", 4);
+        }));
+        assert!(t.contains("holds the producer end already"), "{t}");
+    }
 }

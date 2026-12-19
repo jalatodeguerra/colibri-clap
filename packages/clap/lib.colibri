@@ -28,6 +28,29 @@ pub type Events = native.Events
 /// The instance's channels between the main-thread code and the audio code (atomic cells, the
 /// parameter values, the log). Main thread only; the processor cannot store it.
 pub type Link = native.Link
+
+// What the main thread holds of the rings and buffer slots it shares with the processor. They are
+// host classes with the operations of one end only, because the core `Ring[T]` and
+// `BufferSlot[T]` let the main thread `latch` or `pop` too, which would race the audio thread
+// (compiled code takes no per-end lock). A processor cannot store one: the activation refuses
+// every host object. The processor gets the core `Ring[T]` and `BufferSlot[T]` from `Link.ring_*`
+// and `Link.slot_*` in its constructor.
+
+/// The main thread's end of a ring of floats it pushes into (`link.producer_float`).
+pub type ProducerFloat = native.ProducerFloat
+pub type ProducerInt = native.ProducerInt
+pub type ProducerBool = native.ProducerBool
+/// The main thread's end of a ring of floats it pops from (`link.consumer_float`).
+pub type ConsumerFloat = native.ConsumerFloat
+pub type ConsumerInt = native.ConsumerInt
+pub type ConsumerBool = native.ConsumerBool
+/// The main thread's end of a buffer slot of `f32` buffers: `publish` and `collect`
+/// (`link.slot_writer_f32`).
+pub type SlotWriterF32 = native.SlotWriterF32
+pub type SlotWriterFloat = native.SlotWriterFloat
+pub type SlotWriterI32 = native.SlotWriterI32
+pub type SlotWriterInt = native.SlotWriterInt
+pub type SlotWriterU8 = native.SlotWriterU8
 /// The parameter values `Plugin.save` reads.
 pub type ParamReader = native.ParamReader
 /// The parameter values `Plugin.load` writes.
@@ -92,7 +115,7 @@ pub const SLEEP = 3
 // `Plugin.split_blocks_at_params`: the shortest part, when it is turned on without a choice
 pub const DEFAULT_MIN_CHUNK = 32
 
-// The end of a `Ring` a caller holds (`Link.ring_float` and the others)
+// The end of a `Ring` the processor holds (`Link.ring_float` and the others, in `make`)
 pub const PRODUCER = 1
 pub const CONSUMER = 2
 
@@ -129,7 +152,8 @@ pub interface Plugin {
     fn param_text(self, id: int, value: float) -> str => "{value}"
     /// The value a text means, or `none` when it means none.
     fn text_to_param(self, id: int, text: str) -> float? => none
-    /// Runs when the instance is created: set up `Link` cells, start timers.
+    /// Runs when the instance is created: set up `Link` cells, start timers, take the main
+    /// thread's ends of rings and buffer slots (`link.producer_*`, `consumer_*`, `slot_writer_*`).
     fn on_main(self, link: Link) {}
     /// Runs on the main thread's timer when the plugin asks for one.
     fn tick(self) {}
@@ -296,7 +320,8 @@ pub fn test_config(sample_rate: float) -> ActivateConfig {
 }
 
 /// Calls `make` the way the host does: the rings and slots it asks the link for are the
-/// processor's, and the host's checks of them run. An error names what is wrong.
+/// processor's, and the host's checks of them run. An error names what is wrong. A link of a
+/// running plugin (the one `on_main` gets from the host) refuses it: only for a `test_link`.
 pub fn test_make(link: Link, make: fn(ActivateConfig, Link) -> Processor, cfg: ActivateConfig) -> Result[Processor] {
     link.test_begin_make()
     let p = make(cfg, link)
@@ -307,7 +332,7 @@ pub fn test_make(link: Link, make: fn(ActivateConfig, Link) -> Processor, cfg: A
 }
 
 /// What the host does before each block: latches the buffer slots the processor asked for (and
-/// collects the buffers it gave back).
+/// collects the buffers it gave back). Only for a `test_link`: a running plugin's link refuses it.
 pub fn test_latch(link: Link) {
     link.test_latch()
 }

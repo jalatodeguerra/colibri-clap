@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
-use clack_host::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
+use clack_host::events::event_types::{
+    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent,
+};
 use clack_host::extensions::prelude::*;
 use clack_host::prelude::*;
 
@@ -207,6 +209,10 @@ pub enum In {
     NoteOn(u32, u16, f64),
     /// A CLAP note off: key and velocity.
     NoteOff(u32, u16, f64),
+    /// A CLAP note off for every key, channel and note id (what a host's "all notes off" sends).
+    NoteOffAll(u32),
+    /// A CLAP note choke of every note.
+    NoteChokeAll(u32),
     /// A MIDI message (the MIDI dialect).
     Midi(u32, [u8; 3]),
 }
@@ -380,6 +386,12 @@ fn run_core(
                         }
                         In::NoteOff(t, key, v) => {
                             ev_buf.push(&NoteOffEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
+                        }
+                        In::NoteOffAll(t) => {
+                            ev_buf.push(&NoteOffEvent::new(t, Pckn::match_all(), 0.0))
+                        }
+                        In::NoteChokeAll(t) => {
+                            ev_buf.push(&NoteChokeEvent::new(t, Pckn::match_all()))
                         }
                         In::Midi(t, data) => ev_buf.push(&MidiEvent::new(t, 0, data)),
                     }

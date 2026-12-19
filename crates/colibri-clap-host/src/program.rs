@@ -138,6 +138,9 @@ impl Program {
         let params = ParamValues::from_values(&table.defaults());
         let link = Link::new(params.clone());
         let shared = link.shared();
+        // The link of a running plugin: its `test_*` helpers (which latch slots and claim ring
+        // ends as the host does) would race the audio thread if plugin code called them.
+        shared.set_hosted();
         let link = vm.insert(link);
         let sidechain = f.sidechain.call(&mut vm, ()).map_err(call)?;
         let notes = f.notes.call(&mut vm, ()).map_err(call)?;
@@ -256,30 +259,18 @@ impl Program {
         // SAFETY: the caller promises the record.
         let view = unsafe { ObjectView::from_ptr(object) }
             .map_err(|e| format!("the plugin's compiled code is damaged: {e}"))?;
-        let l = self.link;
-        let make = self.f.make;
-        // What the constructor asks of the link is the processor's: its ring ends and slots.
-        self.shared.begin_make();
-        let made = make.call(
-            &mut self.vm,
-            (
-                cfg.sample_rate,
-                i64::from(cfg.min_frames),
-                i64::from(cfg.max_frames),
-                i64::from(cfg.in_channels),
-                i64::from(cfg.out_channels),
-                l,
-            ),
-        );
-        let checked = self.shared.end_make();
-        made.map_err(|e| err("the plugin's make", e))?;
-        checked?;
-        let Some(colibri_clap_native::Handoff(Some(root))) = self.vm.remove_state::<Handoff>()
-        else {
-            return Err("the plugin's make did not return a processor".to_string());
+        let root = self.make_processor(cfg)?;
+        if let Err(e) = self.vm.quiesce() {
+            self.discard(root);
+            return Err(err("quiescing the Vm", e));
+        }
+        let id = match program_id(&self.program_bytes) {
+            Ok(id) => id,
+            Err(e) => {
+                self.discard(root);
+                return Err(err("the program id", e));
+            }
         };
-        self.vm.quiesce().map_err(|e| err("quiescing the Vm", e))?;
-        let id = program_id(&self.program_bytes).map_err(|e| err("the program id", e))?;
         let activation = self
             .vm
             .activate_object_with_shims(root, view.as_bytes(), &id, &|n| shim_of(n))
@@ -300,6 +291,59 @@ impl Program {
                 self.vm.deactivate(activation);
                 Err(message)
             }
+        }
+    }
+
+    /// Runs the plugin's `make` and takes the processor it built. What `make` asks of the link is
+    /// the processor's (its ring ends and slots), and the checks of those run after it. Whatever
+    /// the outcome, nothing is left in the Vm's state: a processor built by a `make` whose checks
+    /// failed is dropped here, not kept for a later activation to find.
+    fn make_processor(&mut self, cfg: &ActivateCfg) -> Result<colibri_runtime::Value, String> {
+        let l = self.link;
+        let make = self.f.make;
+        self.shared.begin_make();
+        let made = make.call(
+            &mut self.vm,
+            (
+                cfg.sample_rate,
+                i64::from(cfg.min_frames),
+                i64::from(cfg.max_frames),
+                i64::from(cfg.in_channels),
+                i64::from(cfg.out_channels),
+                l,
+            ),
+        );
+        let checked = self.shared.end_make();
+        let root = match self.vm.remove_state::<Handoff>() {
+            Some(Handoff(root)) => root,
+            None => None,
+        };
+        let failure = match (made, checked) {
+            (Err(e), _) => Some(err("the plugin's make", e)),
+            (Ok(()), Err(message)) => Some(message),
+            (Ok(()), Ok(())) if root.is_none() => {
+                Some("the plugin's make did not return a processor".to_string())
+            }
+            (Ok(()), Ok(())) => None,
+        };
+        match (failure, root) {
+            (None, Some(root)) => Ok(root),
+            (failure, root) => {
+                if let Some(root) = root {
+                    self.discard(root);
+                }
+                Err(failure.unwrap_or_else(|| "the plugin's make built no processor".to_string()))
+            }
+        }
+    }
+
+    /// Frees a processor that will not be activated. The Vm has no call that drops a graph
+    /// root (a class object must be released by the engine, and a debug engine says so when one
+    /// is dropped), so the root goes through the activation and back: the walk frees it if it
+    /// refuses it, and the deactivation frees it if not.
+    fn discard(&mut self, root: colibri_runtime::Value) {
+        if let Ok(activation) = self.vm.activate(root) {
+            self.vm.deactivate(activation);
         }
     }
 
@@ -480,5 +524,68 @@ mod tests {
         assert_eq!((p.fn_id, r.map(|e| e.fn_id)), (1, None));
         let e = select_entries(&view, 8).unwrap_err();
         assert!(e.contains("entry key 8"), "{e}");
+    }
+
+    /// Loads `tests/fixtures/NAME` (a tiny plugin) and makes its `Program`.
+    fn fixture(name: &str) -> Result<Program, String> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let mut vm = new_vm(Default::default())?;
+        vm.load_package(&dir)
+            .map_err(|e| format!("loading the fixture {name}: {e}"))?;
+        vm.run_main().map_err(|e| format!("main: {e}"))?;
+        Program::new(vm, Vec::new())
+    }
+
+    const CFG: ActivateCfg = ActivateCfg {
+        sample_rate: 48_000.0,
+        min_frames: 1,
+        max_frames: 512,
+        in_channels: 2,
+        out_channels: 2,
+    };
+
+    #[test]
+    fn a_plugin_calling_a_test_helper_of_its_link_is_refused() {
+        let e = fixture("hosted_latch").err().expect("on_main must fail");
+        assert!(e.contains("Plugin.on_main"), "{e}");
+        assert!(
+            e.contains("test_latch") && e.contains("belongs to a running plugin"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_processor_holding_the_main_threads_end_is_refused() {
+        // the checker refuses the field when the program loads, before any activation
+        let e = fixture("main_handle").err().expect("the field is refused");
+        assert!(
+            e.contains("the field `tx` of the class `Proc`")
+                && e.contains("ProducerFloat")
+                && e.contains("cannot hold"),
+            "{e}"
+        );
+        // and compiled code cannot call the handle's methods either (they are not `@realtime`)
+        let e = fixture("main_handle_global")
+            .err()
+            .expect("the use is refused");
+        assert!(
+            e.contains("`clap_native.ProducerFloat.try_push_from`, which is not marked realtime"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_make_whose_checks_fail_leaves_no_processor_in_the_vm() {
+        let mut p = fixture("lonely_end").expect("the program");
+        let e = p.make_processor(&CFG).unwrap_err();
+        assert!(e.contains("`lonely`"), "{e}");
+        assert!(
+            p.vm.remove_state::<Handoff>().is_none(),
+            "the processor `make` built was left in the Vm's state"
+        );
+        // the audio side of the link is ended too: the main side can ask for its ends again
+        assert!(p.shared.audio_slots().is_empty());
     }
 }

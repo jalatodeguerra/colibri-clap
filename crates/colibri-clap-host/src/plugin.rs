@@ -171,8 +171,46 @@ pub struct Main<'a> {
     host_params: Option<HostParams>,
     host_log: Option<HostLog>,
     host_timer: Option<HostTimer>,
-    /// The timer the plugin asked for, once the host has given one.
-    timer: Cell<Option<TimerId>>,
+    /// The timer the plugin asked for, once the host has given one, and what the host refused.
+    timer: RefCell<TimerState>,
+    /// A failing `Plugin.tick` was logged since the last activation (later ones are not: a
+    /// timer that ticks every 20 ms would fill the log).
+    tick_failure_logged: Cell<bool>,
+}
+
+/// What the instance's timer is, and what the host refused: the data of [`TimerState::plan`].
+#[derive(Default)]
+struct TimerState {
+    /// The timer the host gave: its id and its period.
+    registered: Option<(TimerId, u32)>,
+    /// A period the host refused. The same period is not asked for again (it would be refused
+    /// again, and logged again, at every pump).
+    refused: Option<u32>,
+}
+
+/// What `ensure_timer` does for the period the plugin wants now.
+#[derive(Debug, PartialEq, Eq)]
+enum TimerPlan {
+    Nothing,
+    /// Register a timer of this period.
+    Register(u32),
+    /// Unregister the timer and register one of this period (the plugin asked for another
+    /// period than the one registered, say after the default for buffer slots).
+    Replace(TimerId, u32),
+}
+
+impl TimerState {
+    fn plan(&self, wanted: Option<u32>) -> TimerPlan {
+        let Some(ms) = wanted else {
+            return TimerPlan::Nothing;
+        };
+        match self.registered {
+            Some((_, have)) if have == ms => TimerPlan::Nothing,
+            Some((id, _)) => TimerPlan::Replace(id, ms),
+            None if self.refused == Some(ms) => TimerPlan::Nothing,
+            None => TimerPlan::Register(ms),
+        }
+    }
 }
 
 impl Main<'_> {
@@ -201,26 +239,42 @@ impl Main<'_> {
     }
 
     /// Registers the one timer of the instance when the plugin asked for it (`Link.start_timer`,
-    /// or a buffer slot, which needs its returned buffers collected). A host without the timer
-    /// extension, or that refuses, leaves the plugin without `tick`; the buffers are then
-    /// collected on the host's main-thread callbacks and at the next `publish`.
+    /// or a buffer slot, which needs its returned buffers collected), and registers it again
+    /// when the plugin then asks for another period. A host without the timer extension, or
+    /// that refuses a period (once, in the log), leaves the plugin without `tick`; the buffers
+    /// are then collected on the host's main-thread callbacks and at the next `publish`.
     fn ensure_timer(&self) {
-        if self.timer.get().is_some() {
-            return;
-        }
-        let (Some(timer), Some(ms)) = (&self.host_timer, self.program.borrow().timer_ms()) else {
+        let Some(timer) = &self.host_timer else {
             return;
         };
+        let wanted = self.program.borrow().timer_ms();
+        let plan = self.timer.borrow().plan(wanted);
+        let ms = match plan {
+            TimerPlan::Nothing => return,
+            TimerPlan::Register(ms) => ms,
+            TimerPlan::Replace(old, ms) => {
+                let _ = timer.unregister_timer(&self.host, old);
+                self.timer.borrow_mut().registered = None;
+                ms
+            }
+        };
         match timer.register_timer(&self.host, ms) {
-            Ok(id) => self.timer.set(Some(id)),
-            Err(e) => self.log(LogSeverity::Warning, &format!("no timer: {e}")),
+            Ok(id) => self.timer.borrow_mut().registered = Some((id, ms)),
+            Err(e) => {
+                self.timer.borrow_mut().refused = Some(ms);
+                self.log(
+                    LogSeverity::Warning,
+                    &format!("no timer of {ms} ms ({e}): the plugin's tick will not run"),
+                );
+            }
         }
     }
 }
 
 impl Drop for Main<'_> {
     fn drop(&mut self) {
-        if let (Some(timer), Some(id)) = (&self.host_timer, self.timer.take()) {
+        let registered = self.timer.borrow_mut().registered.take();
+        if let (Some(timer), Some((id, _))) = (&self.host_timer, registered) {
             let _ = timer.unregister_timer(&self.host, id);
         }
     }
@@ -229,12 +283,17 @@ impl Drop for Main<'_> {
 /// The host's timer: the plugin's `tick`, and the buffers the audio side gave back are freed.
 impl PluginTimerImpl for Main<'_> {
     fn on_timer(&self, timer_id: TimerId) {
-        if self.timer.get() != Some(timer_id) {
+        if self.timer.borrow().registered.map(|(id, _)| id) != Some(timer_id) {
             return;
         }
         let ticked = self.program.borrow_mut().tick();
-        if let Err(e) = ticked {
-            self.log(LogSeverity::PluginMisbehaving, &e);
+        if let Err(e) = ticked
+            && !self.tick_failure_logged.replace(true)
+        {
+            self.log(
+                LogSeverity::PluginMisbehaving,
+                &format!("{e} (further failures of tick are not logged until the plugin is activated again)"),
+            );
         }
         self.program.borrow().collect();
         self.pump_program();
@@ -499,7 +558,8 @@ impl<S: ObjectSource> ColibriPlugin<S> {
                         host_params,
                         host_log,
                         host_timer,
-                        timer: Cell::new(None),
+                        timer: RefCell::default(),
+                        tick_failure_logged: Cell::new(false),
                     };
                     main.pump_program();
                     Ok(main)
@@ -547,6 +607,7 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
             )));
         }
         shared.bad_buffers.reset();
+        main.tick_failure_logged.set(false);
         let mut program = main.program.borrow_mut();
         // SAFETY: `S::object()` is the address of the linked record.
         let (inst, activation) = unsafe { program.activate(&cfg, S::object()) }.map_err(failure)?;
@@ -812,8 +873,10 @@ impl HostSide for ClapSide<'_, '_, '_> {
 
 /// One CLAP event as the package's `Events` has it (real-time design 9.2): CLAP note events and
 /// MIDI (whichever dialect the host chose) become the same kinds. A note choke is a note off
-/// (velocity 0); a note on of velocity 0 in MIDI is a note off; a note event for any key (`-1`)
-/// is no note and is dropped; the pressure note expression is a `PRESSURE` of its key. Events
+/// (velocity 0); a note on of velocity 0 in MIDI is a note off; a note on for any key (`-1`) is
+/// no note and is dropped, but a note off or choke for any key or channel (which is what an "all
+/// notes off", or a note addressed by its id alone, looks like) stays a `NOTE_OFF` with key or
+/// channel `-1` (see `events::note`); the pressure note expression is a `PRESSURE` of its key. Events
 /// the package has no kind for (other expressions, SysEx, MIDI 2, transport) are not passed on,
 /// and neither is a parameter event for a CLAP id the plugin does not have.
 fn normalise(e: &clack_plugin::events::UnknownEvent, table: &ParamTable) -> Option<Norm> {
@@ -872,6 +935,63 @@ mod tests {
             constant_mask: 0,
         };
         (buf, ptrs)
+    }
+
+    #[test]
+    fn the_timer_is_registered_once_replaced_for_another_period_and_a_refusal_is_remembered() {
+        let mut t = TimerState::default();
+        assert_eq!(t.plan(None), TimerPlan::Nothing);
+        assert_eq!(t.plan(Some(100)), TimerPlan::Register(100));
+        t.registered = Some((TimerId(7), 100));
+        assert_eq!(t.plan(Some(100)), TimerPlan::Nothing, "nothing to do");
+        assert_eq!(
+            t.plan(Some(20)),
+            TimerPlan::Replace(TimerId(7), 20),
+            "the plugin asked for another period after the default one"
+        );
+        // a host that refuses a period is not asked for it again at every pump
+        let r = TimerState {
+            refused: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(r.plan(Some(100)), TimerPlan::Nothing);
+        assert_eq!(
+            r.plan(Some(20)),
+            TimerPlan::Register(20),
+            "another period is a new ask"
+        );
+    }
+
+    #[test]
+    fn a_note_off_or_choke_for_any_key_or_channel_is_a_wildcard_note_off() {
+        use clack_plugin::events::event_types::{NoteChokeEvent, NoteOffEvent, NoteOnEvent};
+        use clack_plugin::events::{Match, Pckn};
+        let table = ParamTable::from_lists(&[], &[]).unwrap();
+        let off = |p: Pckn| {
+            let e = NoteOffEvent::new(5, p, 0.5);
+            normalise(e.as_unknown(), &table).map(|n| (n.kind, n.id, n.chan, n.value))
+        };
+        assert_eq!(
+            off(Pckn::new(0u16, 2u16, 60u16, 1u32)),
+            Some((2, 60, 2, 0.5))
+        );
+        assert_eq!(off(Pckn::match_all()), Some((2, -1, -1, 0.5)), "all notes");
+        assert_eq!(
+            off(Pckn::new(0u16, 3u16, Match::All, Match::All)),
+            Some((2, -1, 3, 0.5)),
+            "all the notes of channel 3"
+        );
+        assert_eq!(
+            off(Pckn::new(0u16, Match::All, 61u16, Match::All)),
+            Some((2, 61, -1, 0.5)),
+            "key 61 on every channel"
+        );
+        let choke = NoteChokeEvent::new(9, Pckn::match_all());
+        let n = normalise(choke.as_unknown(), &table).expect("a choke of everything");
+        assert_eq!((n.kind, n.id, n.chan, n.value), (2, -1, -1, 0.0));
+        // a note on is for one key
+        let on = NoteOnEvent::new(1, Pckn::match_all(), 1.0);
+        assert!(normalise(on.as_unknown(), &table).is_none());
     }
 
     #[test]
@@ -950,9 +1070,10 @@ mod tests {
         assert_eq!((off.kind, off.id, off.value), (NOTE_OFF, 60, 0.25));
         let choke = norm(&NoteChokeEvent::new(7, Pckn::new(0u16, 2u16, 60u16, 7u32))).unwrap();
         assert_eq!((choke.kind, choke.id, choke.value), (NOTE_OFF, 60, 0.0));
-        // a wildcard key is no note
+        // a wildcard key is no note on, but a note off or choke of every note stays one
         assert_eq!(norm(&NoteOnEvent::new(0, Pckn::match_all(), 1.0)), None);
-        assert_eq!(norm(&NoteChokeEvent::new(0, Pckn::match_all())), None);
+        let all = norm(&NoteChokeEvent::new(0, Pckn::match_all())).unwrap();
+        assert_eq!((all.kind, all.id, all.chan), (NOTE_OFF, -1, -1));
     }
 
     #[test]

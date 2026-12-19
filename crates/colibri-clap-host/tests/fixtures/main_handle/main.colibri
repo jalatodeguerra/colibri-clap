@@ -1,0 +1,34 @@
+// A plugin whose processor holds the main thread's end of a ring (it got it through a module
+// value): the activation refuses a host object in the graph.
+import clap
+
+let mut TX: clap.ProducerFloat? = none
+
+class Fixture {}
+
+impl clap.Plugin for Fixture {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor { id: "dev.colibri.fixture", name: "Fixture", vendor: "colibri-clap", features: ["audio-effect"] }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] => []
+
+    fn on_main(self, link: clap.Link) {
+        TX = some(link.producer_float("q", 4))
+    }
+}
+
+class Proc {
+    tx: clap.ProducerFloat
+}
+
+impl clap.Processor for Proc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int => clap.CONTINUE
+}
+
+fn make(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor => Proc { tx: TX.expect("on_main ran") }
+
+fn main() {
+    clap.export(Fixture {}, make)
+}

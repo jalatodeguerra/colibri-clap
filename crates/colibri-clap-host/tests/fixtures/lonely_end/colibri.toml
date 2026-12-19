@@ -1,0 +1,5 @@
+[package]
+name = "lonely_end"
+
+[dependencies]
+clap = { path = "../../../../../packages/clap" }

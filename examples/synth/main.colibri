@@ -105,10 +105,11 @@ impl Voices {
         self.inc[v] = 440.0 * math.pow(2.0, float(key - 69) / 12.0) / self.sr
     }
 
+    /// Releases the voices of `key`; key -1 is "all notes" (the synth has one channel).
     @realtime
     fn note_off(self, key: int) {
         for i in 0..VOICES {
-            if self.gate[i] == 1 && self.key[i] == key {
+            if self.gate[i] == 1 && (key < 0 || self.key[i] == key) {
                 self.gate[i] = 0
             }
         }
@@ -283,6 +284,41 @@ test "a note off lets the voice release to silence" {
     }
     assert(!v.active(), "the voice has released")
     assert_eq(v.process(io, clap.test_events()), clap.CONTINUE_IF_NOT_QUIET)
+}
+
+test "a note off for key -1 releases every voice" {
+    let v = voices(1000.0)
+    v.params.set(DECAY, 0.05)
+    let io = clap.test_io(8, 2, 2)
+    let ev = clap.test_events()
+    ev.test_push(clap.NOTE_ON, 0, 60, 0, 1.0)
+    ev.test_push(clap.NOTE_ON, 0, 64, 1, 1.0)
+    ev.test_push(clap.NOTE_ON, 0, 67, 2, 1.0)
+    v.process(io, ev)
+    let off = clap.test_events()
+    off.test_push(clap.NOTE_OFF, 0, -1, -1, 0.0)
+    v.process(io, off)
+    for k in 0..30 {
+        v.process(io, clap.test_events())
+    }
+    assert(!v.active(), "all the voices released")
+}
+
+test "a note off for a key leaves the other voices held" {
+    let v = voices(1000.0)
+    v.params.set(DECAY, 0.05)
+    let io = clap.test_io(8, 2, 2)
+    let ev = clap.test_events()
+    ev.test_push(clap.NOTE_ON, 0, 60, 0, 1.0)
+    ev.test_push(clap.NOTE_ON, 0, 64, 0, 1.0)
+    v.process(io, ev)
+    let off = clap.test_events()
+    off.test_push(clap.NOTE_OFF, 0, 60, 0, 0.0)
+    v.process(io, off)
+    for k in 0..30 {
+        v.process(io, clap.test_events())
+    }
+    assert(v.active(), "key 64 is still held")
 }
 
 test "a ninth note steals the oldest voice" {
