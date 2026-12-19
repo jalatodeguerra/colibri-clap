@@ -80,6 +80,7 @@ jobs:
       # The package's and the example's own tests, in the interpreter.
       - run: colibri test packages/clap
       - run: colibri test examples/gain
+      - run: colibri test examples/gesture
       # Builds gain.clap with `colibri-clap build` and loads it (tests/gain.rs).
       - run: cargo test -p colibri-clap
         env:

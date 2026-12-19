@@ -309,7 +309,9 @@ impl Instance {
     }
 
     /// The block ends in a fault: silence for the whole host block, an end for every gesture
-    /// still open, the instance marked.
+    /// still open, the instance marked. What the code asked of the host before the fault (the
+    /// part's out events) is still passed on, so that every gesture the host heard begin is
+    /// ended.
     fn fail(
         &mut self,
         block: &BlockIo<'_>,
@@ -319,11 +321,12 @@ impl Instance {
     ) -> BlockResult {
         self.faulted = true;
         silence(block, 0);
+        self.drain(host, start);
+        let end = block.frames.saturating_sub(1);
         let mut view = self.out_view();
         for index in view.open_ids() {
-            host.push(HostOut::End { time: start, index });
+            host.push(HostOut::End { time: end, index });
         }
-        view.clear();
         view.close_all();
         BlockResult::Fault(fault)
     }

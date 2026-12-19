@@ -1,0 +1,5 @@
+[package]
+name = "gesture"
+
+[dependencies]
+clap = { path = "../../packages/clap" }
