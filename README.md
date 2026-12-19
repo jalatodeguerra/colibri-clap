@@ -2,7 +2,7 @@
 
 Write [CLAP](https://cleveraudio.org/) audio plugins in [Colibri](https://github.com/jalatodeguerra/Colibri): the plugin's description, parameters, state and its DSP, with no Rust written per plugin.
 
-Status: milestone 1. `examples/gain`, written only in Colibri, builds into a `gain.clap` on Linux and passes [clap-validator](https://github.com/free-audio/clap-validator) 0.4.1 (32 passed, 0 failed, 1 warning, 11 skipped: see [Validating](#validating)).
+Status: milestone 2. `examples/gain` (an effect) and `examples/synth` (an eight-voice instrument with note input), written only in Colibri, build into `.clap` files on Linux and pass [clap-validator](https://github.com/free-audio/clap-validator) 0.4.1 (gain: 32 passed, 0 failed, 1 warning, 11 skipped; synth: 36 passed, 0 failed, 0 warnings, 8 skipped, the note tests among them: see [Validating](#validating)).
 
 ## What is here
 
@@ -12,11 +12,23 @@ Status: milestone 1. `examples/gain`, written only in Colibri, builds into a `ga
 | `crates/colibri-clap-host/` | the Rust layer of a plugin: the CLAP entry (on [clack](https://github.com/prokopyl/clack)), the main-thread Vm, the audio processor that calls the compiled `@realtime` code, the `entry!()` macro |
 | `crates/colibri-clap/` | the `colibri-clap` tool: `colibri-clap build` |
 | `examples/gain/` | a stereo gain with one parameter, in Colibri only |
+| `examples/synth/` | an eight-voice synth (sine or saw, attack and release) with a note input port, sample-accurate notes and parameter events |
+| `examples/wavetable/` | a plugin that tests what the main thread shares with the audio code through the `Link`: a wavetable published through a `BufferSlot`, values sent through a `Ring`, the host's timer, `split_blocks_at_params` |
 | `examples/gesture/` | a plugin that answers parameter changes through the parameter output (values and gestures) and faults on purpose: it tests the shims and the fault path through compiled code |
 | `examples/probe/` | a plugin that tests the host layer: two processor classes (the one `make` returns must be called) and a `reset` the first block depends on |
 | `scripts/validate.sh` | builds clap-validator 0.4.1 and runs it on a plugin |
 
 The audio code of a plugin (`@realtime process`) is compiled ahead of time by `colibri build-rt` into an object that is linked into the plugin library; everything that is not on the audio thread (description, parameter text, state, `make`) runs in a Colibri Vm on the main thread. The design is in the Colibri repository's real-time design (the `clap` package, section 9).
+
+## What a plugin can use (besides gain's parameters)
+
+* **Notes.** `Plugin.ports()` returns `clap.Ports { sidechain: false, notes: true }` for one note input port. It takes CLAP note events and MIDI (CLAP preferred), and the Rust layer turns both into the kinds of `Events`: `NOTE_ON`, `NOTE_OFF` (a CLAP note off or choke, a MIDI note off, a MIDI note on with velocity 0), `CC`, `BEND`, `PRESSURE` (channel pressure, polyphonic key pressure and the CLAP pressure expression; `ev.key(i)` is the key, or -1 for the whole channel) and `PARAM`, with `key`, `channel`, `velocity`/`cc_value`/`bend`/`pressure` and `time(i)`, the frame. A note event for "any key" is dropped. Note-end events and MIDI out are not there yet. `examples/synth` handles events at their frame: it renders up to the next event, applies it and goes on.
+* **Parameters, sample-accurately.** `params.get(id)` is the value at the start of the block; the `PARAM` events of the block carry the changes at their frames. A plugin that wants the host layer to do the cutting overrides `Plugin.split_blocks_at_params` to return a number of frames (`clap.DEFAULT_MIN_CHUNK` is 32): `process` is then called for parts of the block, cut at parameter events, none shorter than that (an event nearer than that to the start or end of the block, or to the previous cut, stays inside its part and is delivered at its frame), and `params.get(id)` is the value at the part's start. It is off by default (0): every part is a call.
+* **The main thread and the audio code.** The `Link` makes the channels, in `on_main` and in the processor's constructor `make` (both get the same `Link`):
+  * `link.ring_float(name, capacity, end)`, `ring_int`, `ring_bool`: a `Ring[T]` of that name, the same ring from either call. `end` is `clap.PRODUCER` or `clap.CONSUMER`, the end *the caller* holds; the main thread takes one and `make` the other, and the link refuses the same end on both sides, an end taken twice by one side, another capacity or type, and a processor end with no main-thread end (an error when the plugin is activated). The handle has the core type `Ring[T]` for both ends, so what the code then calls on it (`try_push_from` on the producer, `try_pop_or`/`try_pop_into` on the consumer) is the plugin's convention.
+  * `link.slot_f32(name)`, `slot_f64`, `slot_i32`, `slot_i64`, `slot_u8`: a `BufferSlot[T]`. The main thread builds a `Buffer` and `publish`es it; the processor reads `current()` and `swapped()`. The host latches every slot the processor asked for once per host block, before the compiled code, and collects the buffers it gave back on the timer, after a `tick`, in the main-thread callback and when the plugin is deactivated.
+  * `link.start_timer(ms)`: `Plugin.tick` runs on the main thread at that period, through the CLAP timer-support extension (a host without it never calls `tick`). A plugin with a slot gets a 100 ms timer for the collecting if it asks for none.
+  * Tests in the interpreter: `clap.test_make(link, make, cfg)` calls `make` as the host does (the ends it asks for are the processor's) and `clap.test_latch(link)` does what the host does before a block.
 
 ## Building the gain example (Linux)
 
@@ -44,6 +56,8 @@ colibri test packages/clap      # the package's own tests, in the interpreter
 colibri test examples/gain      # the examples' tests, in the interpreter
 colibri test examples/gesture
 colibri test examples/probe
+colibri test examples/synth
+colibri test examples/wavetable
 cargo test --workspace          # the crates; with COLIBRI set (and on Linux) it also builds
                                 # the examples, loads them, runs audio through the compiled code
                                 # and checks the audio thread allocates nothing
@@ -57,12 +71,15 @@ A block that faults never returns an error to the host (clack would log it on th
 
 ```sh
 COLIBRI=/path/to/colibri scripts/validate.sh            # builds gain.clap, then validates it
-scripts/validate.sh path/to/plugin.clap                 # validates another plugin
+scripts/validate.sh path/to/plugin.clap                 # validates another plugin (target/synth.clap, say,
+                                                        # after `colibri-clap build examples/synth -o target/synth.clap`)
 ```
 
 clap-validator 0.4.1 has no release binary, so the script clones its `0.4.1` tag, checks the commit, and builds it in `target/clap-validator` (`$VALIDATOR_DIR` changes the place).
 
-Result for `examples/gain`: 44 tests run, 32 passed, 0 failed, 1 warning, 11 skipped. The skipped ones are for what the plugin does not have (note ports, 64-bit audio, the preset discovery factory, audio-ports-config and the other layout extensions). The warning is `process-audio-denormals`: the plugin sets flush-to-zero and denormals-are-zero around every call, and the warning is the same for an empty Rust plugin: the test's own generation of denormal input is what takes the time.
+Result for `examples/synth`: 44 tests run, 36 passed, 0 failed, 0 warnings, 8 skipped (what the plugin does not have: 64-bit audio, the preset discovery factory, audio-ports-config and the other layout extensions). The three note tests (`process-note-out-of-place-basic`, `-inconsistent`, `-wildcard`) run and pass.
+
+Result for `examples/gain`: 44 tests run, 32 passed, 0 failed, 1 warning, 11 skipped. The skipped ones are for what the plugin does not have (note ports, which the synth has, 64-bit audio, the preset discovery factory, audio-ports-config and the other layout extensions). The warning is `process-audio-denormals`: the plugin sets flush-to-zero and denormals-are-zero around every call, and the warning is the same for an empty Rust plugin: the test's own generation of denormal input is what takes the time.
 
 ## Colibri revision
 

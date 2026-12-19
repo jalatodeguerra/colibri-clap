@@ -43,7 +43,7 @@ jobs:
       - run: cargo test --workspace
 
   plugin:
-    name: "gain.clap (Linux): build, test, clap-validator"
+    name: "plugins (Linux): build, test, clap-validator"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # The repository's workspace, and the generated plugin project: a workspace of its own,
-          # which only the `Build gain.clap` step puts in `target/ci-plugin-work/cdylib` (the
+          # which only the `Build gain.clap and synth.clap` step puts in `target/ci-plugin-work/cdylib` (the
           # tests of `colibri-clap` generate theirs in temporary folders). Both the tests and that
           # step build it into the target folder `target/ci-plugin-target`
           # (`COLIBRI_CLAP_TARGET_DIR` below), so that folder is what the cache saves. Each entry
@@ -91,20 +91,25 @@ jobs:
       - run: colibri test examples/gain
       - run: colibri test examples/gesture
       - run: colibri test examples/probe
+      - run: colibri test examples/synth
+      - run: colibri test examples/wavetable
       # The host crate with the allocation audit (the feature that counts the allocations of the
       # audio thread), which the tests below do not turn on.
       - run: cargo test -p colibri-clap-host --features alloc-audit
-      # Builds gain.clap with `colibri-clap build` and loads it (tests/gain.rs).
+      # Builds gain.clap, synth.clap and wavetable.clap with `colibri-clap build`, loads them and
+      # runs audio, notes and the main thread's timer through them (tests/*.rs).
       - run: cargo test -p colibri-clap
         env:
           COLIBRI_CLAP_TARGET_DIR: ${{ github.workspace }}/target/ci-plugin-target
-      - name: Build gain.clap
-        run: >
-          cargo run -p colibri-clap -- build examples/gain
-          -o target/gain.clap
-          --colibri "$COLIBRI"
-          --work target/ci-plugin-work
-          --target-dir target/ci-plugin-target
+      - name: Build gain.clap and synth.clap
+        run: |
+          for plugin in gain synth; do
+            cargo run -p colibri-clap -- build "examples/$plugin" \
+              -o "target/$plugin.clap" \
+              --colibri "$COLIBRI" \
+              --work target/ci-plugin-work \
+              --target-dir target/ci-plugin-target
+          done
       # The build of clap-validator (a few minutes) is cached by its commit, which
       # `scripts/validate.sh` checks the clone against (keep the two in step).
       - name: Cache clap-validator
@@ -112,5 +117,9 @@ jobs:
         with:
           path: target/clap-validator/target/release/clap-validator
           key: clap-validator-${{ runner.os }}-152b9823e992d782c5c1fd33bca0295478b919aa
-      - name: clap-validator 0.4.1
+      - name: clap-validator 0.4.1 on gain.clap
         run: scripts/validate.sh target/gain.clap
+      # The synth has a note port: the note tests (process-note-*) run on it and are skipped for
+      # the gain.
+      - name: clap-validator 0.4.1 on synth.clap
+        run: scripts/validate.sh target/synth.clap
