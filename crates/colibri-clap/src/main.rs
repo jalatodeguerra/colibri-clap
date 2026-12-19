@@ -28,8 +28,11 @@ pub struct BuildOptions {
     pub out: PathBuf,
     /// The `colibri` to run (with the `aot` feature).
     pub colibri: PathBuf,
-    /// Where the intermediate files and the cargo target of the generated cdylib go.
+    /// Where the intermediate files go (and, by default, the cargo target of the generated cdylib).
     pub work: Option<PathBuf>,
+    /// The cargo target folder of the generated cdylib: share one between builds to build the
+    /// dependencies once.
+    pub target_dir: Option<PathBuf>,
     /// The folder of the `colibri-clap-host` crate to build against.
     pub host_crate: Option<PathBuf>,
     /// Extra arguments for `colibri build-rt`.
@@ -48,6 +51,8 @@ options:
                         (default: $COLIBRI, then `colibri` on the PATH)
   --work DIR            where intermediate files and the cargo target go
                         (default: DIR/target/colibri-clap)
+  --target-dir DIR      the cargo target folder of the generated library
+                        (default: WORK/target; or $COLIBRI_CLAP_TARGET_DIR)
   --host-crate DIR      the colibri-clap-host crate to build against
                         (default: the one next to this tool's sources)
   -h, --help            this text
@@ -59,6 +64,7 @@ pub fn parse_build(args: &[String], env_colibri: Option<String>) -> Result<Build
     let mut out = None;
     let mut colibri = None;
     let mut work = None;
+    let mut target_dir = None;
     let mut host_crate = None;
     let mut rt_args = Vec::new();
     let mut it = args.iter();
@@ -72,6 +78,7 @@ pub fn parse_build(args: &[String], env_colibri: Option<String>) -> Result<Build
             "-o" | "--output" => out = Some(PathBuf::from(value("--output")?)),
             "--colibri" => colibri = Some(PathBuf::from(value("--colibri")?)),
             "--work" => work = Some(PathBuf::from(value("--work")?)),
+            "--target-dir" => target_dir = Some(PathBuf::from(value("--target-dir")?)),
             "--host-crate" => host_crate = Some(PathBuf::from(value("--host-crate")?)),
             "--" => {
                 rt_args.extend(it.by_ref().cloned());
@@ -101,6 +108,7 @@ pub fn parse_build(args: &[String], env_colibri: Option<String>) -> Result<Build
         out,
         colibri,
         work,
+        target_dir,
         host_crate,
         rt_args,
     })

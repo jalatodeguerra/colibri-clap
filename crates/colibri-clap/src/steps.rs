@@ -172,7 +172,17 @@ pub fn build(opts: &BuildOptions) -> Result<(), String> {
     .filter_map(|n| std::env::var(n).ok().map(|v| (*n, v)))
     .collect();
     gates::check_panic_flags(&flags)?;
-    let target = work.join("target");
+    let target = match (
+        &opts.target_dir,
+        std::env::var_os("COLIBRI_CLAP_TARGET_DIR"),
+    ) {
+        (Some(t), _) => t.clone(),
+        (None, Some(t)) if !t.is_empty() => PathBuf::from(t),
+        _ => work.join("target"),
+    };
+    std::fs::create_dir_all(&target)
+        .map_err(|e| format!("cannot create `{}`: {e}", target.display()))?;
+    let target = target.canonicalize().map_err(|e| e.to_string())?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut build = Command::new(cargo);
     build

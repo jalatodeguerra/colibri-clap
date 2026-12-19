@@ -23,8 +23,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # The crates build and their tests run on every system. The tests that build and load
+  # `gain.clap` need `colibri` and Linux: they skip themselves without `COLIBRI`, and the
+  # `plugin` job below runs them.
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -37,3 +40,55 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+
+  plugin:
+    name: "gain.clap (Linux): build, test, clap-validator"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The generated plugin library has its own target folder, under the repository's.
+          workspaces: |
+            .
+            target/ci-plugin-target
+      # `colibri` of the revision this repository is pinned to, with `colibri build-rt` (the
+      # `aot` feature). Cached by that revision: it is built again only when `colibri-rev.txt`
+      # changes.
+      - name: Read the Colibri revision
+        id: rev
+        run: echo "rev=$(tr -d '[:space:]' < colibri-rev.txt)" >> "$GITHUB_OUTPUT"
+      - name: Cache colibri
+        id: colibri-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/colibri-bin
+          key: colibri-${{ runner.os }}-${{ steps.rev.outputs.rev }}
+      - name: Build colibri
+        if: steps.colibri-cache.outputs.cache-hit != 'true'
+        run: >
+          cargo install
+          --git https://github.com/jalatodeguerra/Colibri
+          --rev ${{ steps.rev.outputs.rev }}
+          colibri-lang --features aot --locked
+          --root ~/colibri-bin
+      - name: Put colibri on the PATH
+        run: |
+          echo "$HOME/colibri-bin/bin" >> "$GITHUB_PATH"
+          echo "COLIBRI=$HOME/colibri-bin/bin/colibri" >> "$GITHUB_ENV"
+      # The package's and the example's own tests, in the interpreter.
+      - run: colibri test packages/clap
+      - run: colibri test examples/gain
+      # Builds gain.clap with `colibri-clap build` and loads it (tests/gain.rs).
+      - run: cargo test -p colibri-clap
+        env:
+          COLIBRI_CLAP_TARGET_DIR: ${{ github.workspace }}/target/ci-plugin-target
+      - name: Build gain.clap
+        run: >
+          cargo run -p colibri-clap -- build examples/gain
+          -o target/gain.clap
+          --colibri "$COLIBRI"
+          --target-dir target/ci-plugin-target
+      - name: clap-validator 0.4.1
+        run: scripts/validate.sh target/gain.clap
