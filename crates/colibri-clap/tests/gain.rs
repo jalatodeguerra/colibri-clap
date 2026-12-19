@@ -226,17 +226,17 @@ fn the_plugin_describes_itself_and_its_parameter() {
     assert!(factory.plugin_descriptor(1).is_none());
 
     let mut inst = instance(&entry, &id);
-    let mut h = inst.plugin_handle();
+    let h = inst.plugin_handle();
     let params = h.get_extension::<PluginParams>().expect("params");
-    assert_eq!(params.count(&mut h), 1);
+    assert_eq!(params.count(&h), 1);
     let mut buf = ParamInfoBuffer::new();
-    let info = params.get_info(&mut h, 0, &mut buf).expect("info");
+    let info = params.get_info(&h, 0, &mut buf).expect("info");
     assert_eq!(info.name, b"Gain");
     assert_eq!(
         (info.min_value, info.max_value, info.default_value),
         (-60.0, 12.0, 0.0)
     );
-    assert_eq!(params.get_value(&mut h, info.id), Some(0.0));
+    assert_eq!(params.get_value(&h, info.id), Some(0.0));
 }
 
 #[test]
@@ -320,31 +320,31 @@ fn the_state_round_trips_through_a_new_instance() {
         );
     }
     {
-        let mut h = a.plugin_handle();
+        let h = a.plugin_handle();
         let params = h.get_extension::<PluginParams>().unwrap();
-        assert_eq!(params.get_value(&mut h, ClapId::new(0)), Some(-18.5));
+        assert_eq!(params.get_value(&h, ClapId::new(0)), Some(-18.5));
     }
     let mut state = Vec::new();
     {
-        let mut h = a.plugin_handle();
+        let h = a.plugin_handle();
         h.get_extension::<PluginState>()
             .unwrap()
-            .save(&mut h, &mut state)
+            .save(&h, &mut state)
             .unwrap();
     }
     assert_eq!(&state[..4], b"CLBS");
     let mut b = instance(&entry, &id);
-    let mut h = b.plugin_handle();
+    let h = b.plugin_handle();
     h.get_extension::<PluginState>()
         .unwrap()
-        .load(&mut h, &mut &state[..])
+        .load(&h, &mut &state[..])
         .unwrap();
     let params = h.get_extension::<PluginParams>().unwrap();
-    assert_eq!(params.get_value(&mut h, ClapId::new(0)), Some(-18.5));
+    assert_eq!(params.get_value(&h, ClapId::new(0)), Some(-18.5));
     // an empty state is refused
     let r = h
         .get_extension::<PluginState>()
         .unwrap()
-        .load(&mut h, &mut &[][..]);
+        .load(&h, &mut &[][..]);
     assert!(r.is_err());
 }
