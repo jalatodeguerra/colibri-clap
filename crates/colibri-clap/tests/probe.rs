@@ -66,7 +66,15 @@ fn a_host_reset_runs_the_reset_again() {
     let Some(path) = probe() else { return };
     let (entry, id) = load(&path, ID);
     let mut inst = instance(&entry, &id);
-    let r = run_with(&mut inst, 5, &|_| vec![], &Options { resets: vec![3] });
+    let r = run_with(
+        &mut inst,
+        5,
+        &|_| vec![],
+        &Options {
+            resets: vec![3],
+            ..Options::default()
+        },
+    );
     // blocks since the reset: 1, 2, 3, then the reset: 1, 2
     for (b, n) in [(0, 1.0), (1, 2.0), (2, 3.0), (3, 1.0), (4, 2.0)] {
         assert!(

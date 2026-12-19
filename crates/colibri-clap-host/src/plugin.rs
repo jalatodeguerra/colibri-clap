@@ -652,6 +652,10 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
     }
 
     fn reset(&mut self) {
+        // only a host reset ends the notes: `start_processing` also runs the reset, and a wake
+        // from sleep keeps its voices (and so their ids). Armed here too, so the clear is audited.
+        let _audit = crate::audit::Armed::new();
+        self.inst.forget_note_ids();
         self.run_reset();
     }
 
@@ -903,31 +907,60 @@ impl HostSide for ClapSide<'_, '_, '_> {
 /// MIDI (whichever dialect the host chose) become the same kinds. A note choke is a note off
 /// (velocity 0); a note on of velocity 0 in MIDI is a note off; a note on for any key (`-1`) is
 /// no note and is dropped, but a note off or choke for any key or channel (which is what an "all
-/// notes off", or a note addressed by its id alone, looks like) stays a `NOTE_OFF` with key or
-/// channel `-1` (see `events::note`); the pressure note expression is a `PRESSURE` of its key. Events
-/// the package has no kind for (other expressions, SysEx, MIDI 2, transport) are not passed on,
-/// and neither is a parameter event for a CLAP id the plugin does not have.
+/// notes off" looks like) stays a `NOTE_OFF` with key or channel `-1` (see `events::note`). One
+/// addressed by its note id alone keeps the id here and is resolved to its key and channel (or
+/// dropped) by `events::NoteIds` when the block takes it; the pressure note expression is a
+/// `PRESSURE` of its key. Events the package has no kind for (other expressions, SysEx, MIDI 2,
+/// transport) are not passed on, and neither is a parameter event for a CLAP id the plugin does
+/// not have.
 fn normalise(e: &clack_plugin::events::UnknownEvent, table: &ParamTable) -> Option<Norm> {
     let time = e.header().time();
     match e.as_core_event()? {
         CoreEventSpace::NoteOn(n) => {
             let p = n.pckn();
-            events::note(NOTE_ON, time, p.raw_key(), p.raw_channel(), n.velocity())
+            events::note(
+                NOTE_ON,
+                time,
+                p.raw_key(),
+                p.raw_channel(),
+                p.raw_note_id(),
+                n.velocity(),
+            )
         }
         CoreEventSpace::NoteOff(n) => {
             let p = n.pckn();
-            events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), n.velocity())
+            events::note(
+                NOTE_OFF,
+                time,
+                p.raw_key(),
+                p.raw_channel(),
+                p.raw_note_id(),
+                n.velocity(),
+            )
         }
         CoreEventSpace::NoteChoke(n) => {
             let p = n.pckn();
-            events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), 0.0)
+            events::note(
+                NOTE_OFF,
+                time,
+                p.raw_key(),
+                p.raw_channel(),
+                p.raw_note_id(),
+                0.0,
+            )
         }
         CoreEventSpace::NoteExpression(x) => {
             if x.expression_type() != Some(NoteExpressionType::Pressure) {
                 return None;
             }
             let p = x.pckn();
-            events::key_pressure(time, p.raw_key(), p.raw_channel(), x.value())
+            events::key_pressure(
+                time,
+                p.raw_key(),
+                p.raw_channel(),
+                p.raw_note_id(),
+                x.value(),
+            )
         }
         CoreEventSpace::Midi(m) => events::midi(time, m.data()),
         CoreEventSpace::ParamValue(p) => {
@@ -938,6 +971,7 @@ fn normalise(e: &clack_plugin::events::UnknownEvent, table: &ParamTable) -> Opti
                 id: index as i32,
                 chan: 0,
                 value: p.value(),
+                note_id: -1,
             })
         }
         _ => None,
@@ -1096,6 +1130,7 @@ mod tests {
             (on.kind, on.time, on.id, on.chan, on.value),
             (NOTE_ON, 5, 60, 2, 0.5)
         );
+        assert_eq!(on.note_id, 7, "the note id travels to the host layer");
         let off = norm(&NoteOffEvent::new(
             6,
             Pckn::new(0u16, 2u16, 60u16, 7u32),
@@ -1109,6 +1144,15 @@ mod tests {
         assert_eq!(norm(&NoteOnEvent::new(0, Pckn::match_all(), 1.0)), None);
         let all = norm(&NoteChokeEvent::new(0, Pckn::match_all())).unwrap();
         assert_eq!((all.kind, all.id, all.chan), (NOTE_OFF, -1, -1));
+        assert_eq!(all.note_id, -1);
+        // the same off by its note id alone keeps the id, for the table to resolve
+        let by_id = norm(&NoteOffEvent::new(
+            0,
+            Pckn::new(0u16, 0u16, clack_plugin::events::Match::All, 7u32),
+            0.0,
+        ))
+        .unwrap();
+        assert_eq!((by_id.id, by_id.chan, by_id.note_id), (-1, 0, 7));
     }
 
     #[test]
@@ -1140,6 +1184,14 @@ mod tests {
             (pr.kind, pr.time, pr.id, pr.chan, pr.value),
             (events::PRESSURE, 9, 62, 1, 0.75)
         );
+        let by_id = norm(&NoteExpressionEvent::new(
+            9,
+            Pckn::new(0u16, 0u16, clack_plugin::events::Match::All, 7u32),
+            NoteExpressionType::Pressure,
+            0.5,
+        ))
+        .expect("addressed by its id alone");
+        assert_eq!((by_id.id, by_id.chan, by_id.note_id), (-1, 0, 7));
         let vol = NoteExpressionEvent::new(9, p, NoteExpressionType::Volume, 0.75);
         assert_eq!(norm(&vol), None, "other expressions are not passed on");
         let v = norm(&ParamValueEvent::new(

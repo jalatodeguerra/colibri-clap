@@ -123,7 +123,9 @@ impl Instance {
         while self.window.len() < EVENT_CAP + 1 && *cursor < host.event_count() {
             let i = *cursor;
             *cursor += 1;
-            let Some(mut e) = host.event(i) else {
+            // Each event of the host's list goes through here once, in order: an id-only note
+            // off becomes one for its key and channel (or is dropped if the id is unknown).
+            let Some(mut e) = host.event(i).and_then(|e| self.note_ids.resolve(e)) else {
                 continue;
             };
             // The host sorts its events and keeps them below `frames`; if it does not, the
@@ -268,11 +270,20 @@ impl Instance {
         })
     }
 
+    /// Forgets the note ids: a host reset ends the notes, whether or not the code has a reset to
+    /// run, so no id is left to end. Allocation-free.
+    pub fn forget_note_ids(&mut self) {
+        self.note_ids.clear();
+    }
+
     /// Calls the compiled `reset` (if the processor has one that the object holds).
     ///
     /// The parameter output of a reset is dropped (the calls are no-ops, see `in_reset`): the
     /// host can receive events only in a `process` or a `flush`, and a reset is neither. A
     /// gesture that was open stays open (a reset does not end it: the code ends it later).
+    ///
+    /// This does not touch the note ids: it also runs when processing starts (after a sleep, say),
+    /// and that does not end the voices. A host reset forgets them with [`Instance::forget_note_ids`].
     pub fn reset(&mut self) -> Result<(), Fault> {
         let Some((f, hint)) = self.entries.reset else {
             return Ok(());
@@ -411,7 +422,7 @@ fn silence(block: &BlockIo<'_>, from: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{NOTE_ON, Norm};
+    use crate::events::{NOTE_OFF, NOTE_ON, Norm};
     use crate::instance::{
         Entries, shim_begin_gesture, shim_end_gesture, shim_set_param, shim_set_param_at,
     };
@@ -575,6 +586,7 @@ mod tests {
             id: 60,
             chan: 0,
             value: 1.0,
+            note_id: -1,
         }
     }
 
@@ -585,6 +597,7 @@ mod tests {
             id,
             chan: 0,
             value,
+            note_id: -1,
         }
     }
 
@@ -870,6 +883,82 @@ mod tests {
         r.inst.reset().unwrap();
         assert_eq!(r.script.calls.borrow().as_slice(), &[(u32::MAX, 0, 0, 0.0)]);
         assert_eq!(r.inst.fault().code, FAULT_NONE);
+    }
+
+    fn with_id(mut n: Norm, kind: u8, id: i32, key: i32, chan: i32) -> Norm {
+        n.kind = kind;
+        n.note_id = id;
+        n.id = key;
+        n.chan = chan;
+        n
+    }
+
+    /// The event counts of the process calls so far.
+    fn counts(r: &Rig) -> Vec<u32> {
+        r.script.calls.borrow().iter().map(|c| c.1).collect()
+    }
+
+    #[test]
+    fn a_host_reset_forgets_the_note_ids_with_or_without_a_compiled_reset() {
+        for compiled in [true, false] {
+            let mut r = rig(Script::default(), 1);
+            if !compiled {
+                r.inst.entries.reset = None;
+            }
+            let on = with_id(note(0), NOTE_ON, 5, 60, 0);
+            run(&mut r, 8, &mut lists(vec![on]));
+            // what `Plugin::reset` does
+            r.inst.forget_note_ids();
+            r.inst.reset().unwrap();
+            let off = with_id(note(0), NOTE_OFF, 5, -1, -1);
+            run(&mut r, 8, &mut lists(vec![off]));
+            let seen = counts(&r);
+            assert_eq!(
+                seen.last(),
+                Some(&0),
+                "the id-only off after a reset is dropped (compiled reset: {compiled})"
+            );
+        }
+        // and without a reset, a known id is resolved and reaches the code
+        let mut r = rig(Script::default(), 1);
+        run(
+            &mut r,
+            8,
+            &mut lists(vec![with_id(note(0), NOTE_ON, 5, 60, 0)]),
+        );
+        run(
+            &mut r,
+            8,
+            &mut lists(vec![with_id(note(0), NOTE_OFF, 5, -1, -1)]),
+        );
+        assert_eq!(counts(&r).last(), Some(&1));
+    }
+
+    #[test]
+    fn the_reset_that_starting_processing_runs_keeps_the_note_ids() {
+        for compiled in [true, false] {
+            let mut r = rig(Script::default(), 1);
+            if !compiled {
+                r.inst.entries.reset = None;
+            }
+            run(
+                &mut r,
+                8,
+                &mut lists(vec![with_id(note(0), NOTE_ON, 5, 60, 0)]),
+            );
+            // stop, then start: `start_processing` runs only `reset`
+            r.inst.reset().unwrap();
+            run(
+                &mut r,
+                8,
+                &mut lists(vec![with_id(note(0), NOTE_OFF, 5, -1, -1)]),
+            );
+            assert_eq!(
+                counts(&r).last(),
+                Some(&1),
+                "the id-only off still reaches the code (compiled reset: {compiled})"
+            );
+        }
     }
 
     #[test]

@@ -563,10 +563,20 @@ impl LinkShared {
         self.channels.abort_make();
     }
 
-    /// Holds the processor's end of every ring it took (see [`channels`]): the guards go in the
-    /// host's activation state and drop after the audio side stopped.
-    pub fn hold_audio_ends(&self) -> Result<Vec<colibri_runtime::RingEndHold>, String> {
-        self.channels.hold_audio_ends()
+    /// Holds the rings of an activation (see [`channels`]): both ends of the rings the processor
+    /// made itself, and the processor's end of every ring it took through the link. The guards go
+    /// in the host's activation state and drop after the audio side stopped. `count` and `hold`
+    /// are `Activation::ring_count` and `Activation::hold_ring_end`.
+    pub fn hold_activation_rings(
+        &self,
+        count: usize,
+        hold: &dyn Fn(
+            usize,
+            colibri_runtime::RingEnd,
+        )
+            -> Option<Result<colibri_runtime::RingEndHold, colibri_runtime::RingBusy>>,
+    ) -> Result<Vec<colibri_runtime::RingEndHold>, String> {
+        self.channels.hold_activation_rings(count, hold)
     }
 
     /// The buffer slots the processor asked for: what a link with no activation (a `test_link`)

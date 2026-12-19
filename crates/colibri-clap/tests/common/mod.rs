@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
+use clack_host::events::Match;
 use clack_host::events::event_types::{
     MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent,
 };
@@ -232,6 +233,8 @@ pub struct Run {
 pub struct Options {
     /// Blocks that the host `reset`s the plugin before.
     pub resets: Vec<usize>,
+    /// Blocks that the host stops and starts processing before (a sleep and wake): no reset.
+    pub restarts: Vec<usize>,
 }
 
 /// An input event the test host sends: the frame in the block and what happens there.
@@ -243,6 +246,12 @@ pub enum In {
     NoteOn(u32, u16, f64),
     /// A CLAP note off: key and velocity.
     NoteOff(u32, u16, f64),
+    /// A CLAP note on with a note id: key, note id and velocity.
+    NoteOnId(u32, u16, u32, f64),
+    /// A CLAP note off that carries only a note id (key and channel are wildcards).
+    NoteOffId(u32, u32),
+    /// A CLAP note choke that carries only a note id.
+    NoteChokeId(u32, u32),
     /// A CLAP note off for every key, channel and note id (what a host's "all notes off" sends).
     NoteOffAll(u32),
     /// A CLAP note choke of every note.
@@ -400,6 +409,12 @@ fn run_core(
                 if options.resets.contains(&b) {
                     proc.reset();
                 }
+                if options.restarts.contains(&b) {
+                    proc = proc
+                        .stop_processing()
+                        .start_processing()
+                        .expect("start_processing");
+                }
                 for i in 0..BLOCK {
                     in_l[i] = input(b, i);
                     in_r[i] = -input(b, i);
@@ -421,6 +436,18 @@ fn run_core(
                         In::NoteOff(t, key, v) => {
                             ev_buf.push(&NoteOffEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
                         }
+                        In::NoteOnId(t, key, id, v) => {
+                            ev_buf.push(&NoteOnEvent::new(t, Pckn::new(0u16, 0u16, key, id), v))
+                        }
+                        In::NoteOffId(t, id) => ev_buf.push(&NoteOffEvent::new(
+                            t,
+                            Pckn::new(0u16, Match::All, Match::All, id),
+                            0.0,
+                        )),
+                        In::NoteChokeId(t, id) => ev_buf.push(&NoteChokeEvent::new(
+                            t,
+                            Pckn::new(0u16, Match::All, Match::All, id),
+                        )),
                         In::NoteOffAll(t) => {
                             ev_buf.push(&NoteOffEvent::new(t, Pckn::match_all(), 0.0))
                         }

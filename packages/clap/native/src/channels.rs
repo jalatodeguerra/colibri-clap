@@ -27,7 +27,9 @@
 //!
 //! **Holds.** The same goes for the ring ends the processor took: the host holds each of them
 //! with `Ring::hold_end` for the life of the activation ([`Channels::hold_audio_ends`]), so a
-//! `try_pop_or` or `try_push_from` of a stashed copy on the main thread fails "busy" too.
+//! `try_pop_or` or `try_push_from` of a stashed copy on the main thread fails "busy" too. A ring
+//! the processor created itself (not through the link) has no main side at all, so both of its
+//! ends are held ([`Channels::hold_activation_rings`]).
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -207,6 +209,81 @@ impl Channels {
                 }
             }
         }
+        Ok(holds)
+    }
+
+    /// Holds the rings of an activation, for the life of the guards (the host keeps them until the
+    /// audio thread has stopped): both ends of every ring the link did not make, then the
+    /// processor's end of every ring it took through the link ([`Channels::hold_audio_ends`]).
+    ///
+    /// The rings the processor created itself (`Ring[T](capacity: n)` in `make`) are held at both
+    /// ends: the host cannot know which end compiled code uses, and the main thread never
+    /// legitimately holds a handle to such a ring. Compiled code takes no flag, so the
+    /// processor's own use is unaffected; a stashed copy used from the main thread fails "busy".
+    ///
+    /// `count` is `Activation::ring_count` and `hold(index, end)` is `Activation::hold_ring_end`.
+    /// The core hands out no identity for its rings, so the link's rings are recognised by
+    /// probing: both ends of each ring the processor took through the link (and only those) are
+    /// held for the duration of the call, and a ring of the activation whose two ends are then both
+    /// busy is one of them (its audio end is held for good, its main end is the main thread's).
+    /// Call it on the main thread, while no processor runs.
+    ///
+    /// # Errors
+    ///
+    /// A link ring end that is busy, a ring of the processor's own with one end busy, or more
+    /// rings of the graph with both ends busy than the processor took through the link (something
+    /// else holds them).
+    pub(crate) fn hold_activation_rings(
+        &self,
+        count: usize,
+        hold: &dyn Fn(usize, RingEnd) -> Option<Result<RingEndHold, RingBusy>>,
+    ) -> Result<Vec<RingEndHold>, String> {
+        let mut probe = Vec::new();
+        let mut probed = 0usize;
+        for (name, e) in self.rings.borrow().iter() {
+            if e.audio.is_none() {
+                continue;
+            }
+            probed += 1;
+            for which in [RingEnd::Producer, RingEnd::Consumer] {
+                match (e.hold)(which) {
+                    Ok(h) => probe.push(h),
+                    Err(_) => {
+                        return Err(format!(
+                            "an end of the ring `{name}` is held or in use already"
+                        ));
+                    }
+                }
+            }
+        }
+        let mut holds = Vec::new();
+        let mut linked = 0usize;
+        for index in 0..count {
+            let producer = hold(index, RingEnd::Producer);
+            let consumer = hold(index, RingEnd::Consumer);
+            match (producer, consumer) {
+                (Some(Ok(p)), Some(Ok(c))) => {
+                    holds.push(p);
+                    holds.push(c);
+                }
+                // a link ring: both its ends are the probe's
+                (Some(Err(_)), Some(Err(_))) => linked += 1,
+                _ => {
+                    return Err(
+                        "a ring the processor made is held or in use already (one end of it is)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if linked > probed {
+            return Err(format!(
+                "{} rings of the processor have both ends held or in use already, but it took only {probed} through the link",
+                linked
+            ));
+        }
+        drop(probe);
+        holds.extend(self.hold_audio_ends()?);
         Ok(holds)
     }
 
@@ -520,6 +597,73 @@ mod tests {
         assert!(c.hold_audio_ends().is_err(), "held already");
         drop(holds);
         assert_eq!(rx.try_pop(), Ok(Some(1.5)));
+    }
+
+    #[test]
+    fn both_ends_of_a_ring_the_processor_made_are_held_and_the_links_rings_keep_their_main_end() {
+        let c = Channels::default();
+        let tx = c.main_ring::<f64>("q", 4, PRODUCER);
+        c.begin_make();
+        let rx = c.ring::<f64>("q", 4, CONSUMER);
+        assert_eq!(c.end_make(), Ok(()));
+        // the activation's rings: the link's, and one the processor made itself
+        let own = Ring::<f64>::new(4).unwrap();
+        let graph = [rx.clone(), own.clone()];
+        let hold = |i: usize, end| graph.get(i).map(|r| r.hold_end(end));
+        let made = c.hold_activation_rings(graph.len(), &hold).expect("free");
+        assert_eq!(
+            made.len(),
+            3,
+            "both ends of the own ring, the link ring's audio end"
+        );
+        assert!(own.try_push(1.0).is_err(), "producer end held");
+        assert!(own.try_pop().is_err(), "consumer end held");
+        // the link's ring: its main end works, its audio end is held, the probe is gone
+        assert_eq!(tx.try_push(2.5), Ok(true));
+        assert!(rx.try_pop().is_err(), "the processor's end is held");
+        assert!(c.hold_audio_ends().is_err(), "held once already");
+        drop(made);
+        assert_eq!(own.try_push(1.0), Ok(true), "released with the activation");
+        assert_eq!(rx.try_pop(), Ok(Some(2.5)));
+    }
+
+    #[test]
+    fn a_link_ring_the_processor_did_not_take_is_not_probed_and_is_held_at_both_ends() {
+        let c = Channels::default();
+        let tx = c.main_ring::<f64>("main_only", 4, PRODUCER);
+        c.begin_make();
+        assert_eq!(c.end_make(), Ok(()));
+        let graph = [tx.clone()];
+        let hold = |i: usize, end| graph.get(i).map(|r| r.hold_end(end));
+        let made = c.hold_activation_rings(1, &hold).expect("free");
+        assert_eq!(made.len(), 2, "no claim: it is held like a ring of its own");
+        assert!(tx.try_push(1.0).is_err());
+    }
+
+    #[test]
+    fn more_rings_with_both_ends_busy_than_the_processor_took_refuse_the_activation() {
+        let c = Channels::default();
+        let other = Ring::<f64>::new(4).unwrap();
+        let _p = other.hold_end(RingEnd::Producer).unwrap();
+        let _q = other.hold_end(RingEnd::Consumer).unwrap();
+        let graph = [other.clone()];
+        let hold = |i: usize, end| graph.get(i).map(|r| r.hold_end(end));
+        assert!(c.hold_activation_rings(1, &hold).is_err());
+    }
+
+    #[test]
+    fn a_ring_the_processor_made_with_an_end_in_use_refuses_the_activation() {
+        let c = Channels::default();
+        let own = Ring::<f64>::new(4).unwrap();
+        let _taken = own.hold_end(RingEnd::Consumer).unwrap();
+        let graph = [own.clone()];
+        let hold = |i: usize, end| graph.get(i).map(|r| r.hold_end(end));
+        assert!(c.hold_activation_rings(1, &hold).is_err());
+        assert_eq!(
+            own.try_push(1.0),
+            Ok(true),
+            "the end that was taken is released again"
+        );
     }
 
     #[test]
