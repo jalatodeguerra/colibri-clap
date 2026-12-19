@@ -154,18 +154,31 @@ fn a_note_off_by_an_unknown_or_spent_note_id_is_dropped() {
     let Some(path) = synth_clap() else { return };
     let (entry, id) = load(&path, ID);
     let mut inst = instance(&entry, &id);
-    let r = run_in(&mut inst, 50, &|b| match b {
-        0 => vec![In::Param(0, DECAY, 0.1)],
-        2 => vec![In::NoteOnId(0, 60, 1, 1.0), In::NoteOnId(0, 67, 2, 1.0)],
-        10 => vec![In::NoteOffId(0, 99)],
-        20 => vec![In::NoteOffId(0, 1)],
-        25 => vec![In::NoteOffId(0, 1)],
-        _ => vec![],
-    });
+    // a new note starts on key 60 (id 3) after the first one ended: the second off for id 1 is for
+    // a spent id and must not cut it
+    let script = |spent_off: bool| {
+        move |b: usize| match b {
+            0 => vec![In::Param(0, DECAY, 0.1)],
+            2 => vec![In::NoteOnId(0, 60, 1, 1.0), In::NoteOnId(0, 67, 2, 1.0)],
+            10 => vec![In::NoteOffId(0, 99)],
+            20 => vec![In::NoteOffId(0, 1)],
+            22 => vec![In::NoteOnId(0, 60, 3, 1.0)],
+            25 if spent_off => vec![In::NoteOffId(0, 1)],
+            _ => vec![],
+        }
+    };
+    let r = run_in(&mut inst, 50, &script(true));
+    let mut inst = instance(&entry, &id);
+    let reference = run_in(&mut inst, 50, &script(false));
     let block = |b: usize| &r.out[b * BLOCK..(b + 1) * BLOCK];
     assert!(peak(block(19)) > 0.1, "an unknown id released nothing");
     for b in 32..50 {
-        assert!(peak(block(b)) > 0.1, "block {b}: note 2 still holds");
+        assert!(peak(block(b)) > 0.1, "block {b}: the notes still hold");
+        let want = &reference.out[b * BLOCK..(b + 1) * BLOCK];
+        assert!(
+            block(b).iter().zip(want).all(|(p, q)| (p - q).abs() < 1e-5),
+            "block {b}: the off for the spent id changed the sound (it cut note 3)"
+        );
     }
 }
 

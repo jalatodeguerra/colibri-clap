@@ -422,12 +422,16 @@ fn run_core(
                             Pckn::match_all(),
                             v,
                         )),
-                        In::NoteOn(t, key, v) => {
-                            ev_buf.push(&NoteOnEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
-                        }
-                        In::NoteOff(t, key, v) => {
-                            ev_buf.push(&NoteOffEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
-                        }
+                        In::NoteOn(t, key, v) => ev_buf.push(&NoteOnEvent::new(
+                            t,
+                            Pckn::new(0u16, 0u16, key, Match::All),
+                            v,
+                        )),
+                        In::NoteOff(t, key, v) => ev_buf.push(&NoteOffEvent::new(
+                            t,
+                            Pckn::new(0u16, 0u16, key, Match::All),
+                            v,
+                        )),
                         In::NoteOnId(t, key, id, v) => {
                             ev_buf.push(&NoteOnEvent::new(t, Pckn::new(0u16, 0u16, key, id), v))
                         }
