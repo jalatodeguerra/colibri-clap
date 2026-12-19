@@ -11,6 +11,11 @@
 //! * [`program`]: the main-thread Vm of one plugin instance;
 //! * [`plugin`], [`entry`]: the binding to CLAP (clack).
 
+#[cfg(panic = "abort")]
+compile_error!(
+    "colibri-clap-host needs panic = \"unwind\": the shims catch panics so that they do not cross compiled code"
+);
+
 pub mod blocks;
 pub mod entry;
 pub mod events;
