@@ -7,7 +7,11 @@ use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use clack_host::events::event_types::ParamValueEvent;
+use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
+use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
+use clack_host::events::event_types::{
+    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent,
+};
 use clack_host::extensions::prelude::*;
 use clack_host::prelude::*;
 
@@ -49,17 +53,69 @@ pub fn audited_allocations(inst: &mut PluginInstance<Host>) -> u64 {
     unsafe { (ext.0.as_ptr().as_ref().count)(ext.0.plugin_ptr().as_ptr().cast()) }
 }
 
-pub struct Shared;
+/// What the plugin logged through the host's log extension: `"Severity: message"`.
+#[derive(Clone, Default)]
+pub struct Logs(pub std::sync::Arc<Mutex<Vec<String>>>);
+
+#[derive(Default)]
+pub struct Shared(Logs);
+
+impl HostLogImpl for Shared {
+    fn log(&self, severity: LogSeverity, message: &str) {
+        (self.0)
+            .0
+            .lock()
+            .unwrap()
+            .push(format!("{severity:?}: {message}"));
+    }
+}
+
 impl<'a> SharedHandler<'a> for Shared {
     fn request_restart(&self) {}
     fn request_process(&self) {}
     fn request_callback(&self) {}
 }
+
+/// The timers the plugin registered with the test host: `(id, period in ms)`.
+#[derive(Clone, Default)]
+pub struct Timers(pub std::sync::Arc<Mutex<Vec<(u32, u32)>>>);
+
+/// The host's main-thread handler: it has the timer extension and records what is registered.
+pub struct HostMain(Timers);
+
+impl<'a> MainThreadHandler<'a> for HostMain {}
+
+impl HostTimerImpl for HostMain {
+    fn register_timer(&self, period_ms: u32) -> Result<TimerId, HostError> {
+        let mut t = (self.0).0.lock().unwrap();
+        let id = t.len() as u32 + 1;
+        t.push((id, period_ms));
+        Ok(TimerId(id))
+    }
+
+    fn unregister_timer(&self, timer_id: TimerId) -> Result<(), HostError> {
+        (self.0).0.lock().unwrap().retain(|t| t.0 != timer_id.0);
+        Ok(())
+    }
+}
+
 pub struct Host;
 impl HostHandlers for Host {
     type Shared<'a> = Shared;
-    type MainThread<'a> = ();
+    type MainThread<'a> = HostMain;
     type AudioProcessor<'a> = ();
+
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Shared) {
+        builder.register::<HostTimer>();
+        builder.register::<HostLog>();
+    }
+}
+
+/// Ticks the plugin's timer `timer` once, on this (the main) thread.
+pub fn tick(inst: &mut PluginInstance<Host>, timer: u32) {
+    let h = inst.plugin_handle();
+    let ext = h.get_extension::<PluginTimer>().expect("timer support");
+    ext.on_timer(&h, TimerId(timer));
 }
 
 fn colibri() -> Option<PathBuf> {
@@ -116,7 +172,33 @@ pub fn load(path: &Path, id: &str) -> (PluginEntry, CString) {
 }
 
 pub fn instance(entry: &PluginEntry, id: &CString) -> PluginInstance<Host> {
-    PluginInstance::<Host>::new(|_| Shared, |_| (), entry, id, &host_info()).expect("create")
+    instance_with_timers(entry, id).0
+}
+
+/// An instance and the timers it registers.
+pub fn instance_with_timers(entry: &PluginEntry, id: &CString) -> (PluginInstance<Host>, Timers) {
+    let (inst, timers, _) = instance_with_logs(entry, id);
+    (inst, timers)
+}
+
+/// An instance, the timers it registers and what it logs.
+pub fn instance_with_logs(
+    entry: &PluginEntry,
+    id: &CString,
+) -> (PluginInstance<Host>, Timers, Logs) {
+    let timers = Timers::default();
+    let t = timers.clone();
+    let logs = Logs::default();
+    let l = logs.clone();
+    let inst = PluginInstance::<Host>::new(
+        move |_| Shared(l),
+        move |_| HostMain(t),
+        entry,
+        id,
+        &host_info(),
+    )
+    .expect("create");
+    (inst, timers, logs)
 }
 
 pub fn input(block: usize, i: usize) -> f32 {
@@ -131,6 +213,8 @@ pub type Out = (u8, u32, u32, f64);
 pub struct Run {
     /// The left output channel of every block, one after the other.
     pub out: Vec<f32>,
+    /// The right output channel of every block.
+    pub out_right: Vec<f32>,
     /// What each block returned. `process` must never return an error (clack would log it
     /// through the host on the audio thread), so a faulted block is a quiet status here.
     pub status: Vec<ProcessStatus>,
@@ -150,6 +234,23 @@ pub struct Options {
     pub resets: Vec<usize>,
 }
 
+/// An input event the test host sends: the frame in the block and what happens there.
+#[derive(Clone, Copy, Debug)]
+pub enum In {
+    /// A parameter value: CLAP id and value.
+    Param(u32, u32, f64),
+    /// A CLAP note on: key and velocity.
+    NoteOn(u32, u16, f64),
+    /// A CLAP note off: key and velocity.
+    NoteOff(u32, u16, f64),
+    /// A CLAP note off for every key, channel and note id (what a host's "all notes off" sends).
+    NoteOffAll(u32),
+    /// A CLAP note choke of every note.
+    NoteChokeAll(u32),
+    /// A MIDI message (the MIDI dialect).
+    Midi(u32, [u8; 3]),
+}
+
 /// Runs `blocks` blocks (on another thread: the audio thread), with `events(b)` as the input
 /// events of block `b` (`(frame, parameter id, value)`).
 pub fn run(
@@ -166,6 +267,108 @@ pub fn run_with(
     events: &(dyn Fn(usize) -> Vec<(u32, u32, f64)> + Sync),
     options: &Options,
 ) -> Run {
+    run_in_with(
+        inst,
+        blocks,
+        &|b| {
+            events(b)
+                .into_iter()
+                .map(|(t, id, v)| In::Param(t, id, v))
+                .collect()
+        },
+        options,
+    )
+}
+
+/// As `run`, with every kind of input event.
+pub fn run_in(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<In> + Sync),
+) -> Run {
+    run_in_with(inst, blocks, events, &Options::default())
+}
+
+pub fn run_in_with(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<In> + Sync),
+    options: &Options,
+) -> Run {
+    run_core(inst, blocks, events, options, None)
+}
+
+/// What the main thread does while the audio thread runs, and how the two keep step: the audio
+/// thread waits before block `b` until the main thread has allowed it (`allow`), and counts the
+/// blocks it has done. A main thread that never calls `allow` lets the audio run free.
+pub struct Gate {
+    allowed: std::sync::atomic::AtomicUsize,
+    done: std::sync::atomic::AtomicUsize,
+    gated: bool,
+}
+
+impl Gate {
+    /// The audio thread may run blocks `0..n`.
+    pub fn allow(&self, n: usize) {
+        self.allowed.store(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// How many blocks the audio thread has finished.
+    pub fn done(&self) -> usize {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Waits until the audio thread has finished `n` blocks.
+    pub fn wait_done(&self, n: usize) {
+        while self.done() < n {
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_allowed(&self, b: usize) {
+        while self.gated && self.allowed.load(std::sync::atomic::Ordering::Acquire) <= b {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// As `run_in`, while `main` runs on the calling thread (the plugin's main thread) next to the
+/// audio thread: lockstep with `Gate::allow` and `wait_done`, or free-running when `gated` is
+/// false (then `main` simply runs while the blocks go by, and the run ends when both are done).
+pub fn run_with_main(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<In> + Sync),
+    gated: bool,
+    main: &mut dyn FnMut(&mut PluginInstance<Host>, &Gate),
+) -> Run {
+    run_core(
+        inst,
+        blocks,
+        events,
+        &Options::default(),
+        Some((gated, main)),
+    )
+}
+
+type MainWork<'a> = (bool, &'a mut dyn FnMut(&mut PluginInstance<Host>, &Gate));
+
+fn run_core(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<In> + Sync),
+    options: &Options,
+    main: Option<MainWork<'_>>,
+) -> Run {
+    let (gated, mut main) = match main {
+        Some((g, m)) => (g, Some(m)),
+        None => (false, None),
+    };
+    let gate = Gate {
+        allowed: std::sync::atomic::AtomicUsize::new(0),
+        done: std::sync::atomic::AtomicUsize::new(0),
+        gated,
+    };
     let cfg = PluginAudioConfiguration {
         sample_rate: SR,
         min_frames_count: 1,
@@ -175,6 +378,7 @@ pub fn run_with(
     let proc = inst.activate(|_, _| (), cfg).expect("activate");
     let mut result = Run {
         out: Vec::new(),
+        out_right: Vec::new(),
         status: Vec::new(),
         masks: Vec::new(),
         events: Vec::new(),
@@ -192,6 +396,7 @@ pub fn run_with(
             let mut ev_buf = EventBuffer::with_capacity(4096);
             let mut out_ev_buf = EventBuffer::with_capacity(64);
             for b in 0..blocks {
+                gate.wait_allowed(b);
                 if options.resets.contains(&b) {
                     proc.reset();
                 }
@@ -202,13 +407,28 @@ pub fn run_with(
                     out_r[i] = 9.0;
                 }
                 ev_buf.clear();
-                for (t, id, v) in events(b) {
-                    ev_buf.push(&ParamValueEvent::new(
-                        t,
-                        ClapId::new(id),
-                        Pckn::match_all(),
-                        v,
-                    ));
+                for e in events(b) {
+                    match e {
+                        In::Param(t, id, v) => ev_buf.push(&ParamValueEvent::new(
+                            t,
+                            ClapId::new(id),
+                            Pckn::match_all(),
+                            v,
+                        )),
+                        In::NoteOn(t, key, v) => {
+                            ev_buf.push(&NoteOnEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
+                        }
+                        In::NoteOff(t, key, v) => {
+                            ev_buf.push(&NoteOffEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
+                        }
+                        In::NoteOffAll(t) => {
+                            ev_buf.push(&NoteOffEvent::new(t, Pckn::match_all(), 0.0))
+                        }
+                        In::NoteChokeAll(t) => {
+                            ev_buf.push(&NoteChokeEvent::new(t, Pckn::match_all()))
+                        }
+                        In::Midi(t, data) => ev_buf.push(&MidiEvent::new(t, 0, data)),
+                    }
                 }
                 let in_events = InputEvents::from_buffer(&ev_buf);
                 out_ev_buf.clear();
@@ -244,10 +464,17 @@ pub fn run_with(
                     .masks
                     .push(output_audio.as_raw_buffers()[0].constant_mask);
                 result.out.extend_from_slice(&out_l);
+                result.out_right.extend_from_slice(&out_r);
                 result.events.push(read_events(&out_ev_buf));
+                gate.done.store(b + 1, std::sync::atomic::Ordering::Release);
             }
             proc.stop_processing()
         });
+        if let Some(main) = main.as_mut() {
+            main(inst, &gate);
+        }
+        // whatever the main thread did, the audio thread may finish
+        gate.allow(usize::MAX);
         let stopped = h.join().unwrap();
         inst.deactivate(stopped);
     });

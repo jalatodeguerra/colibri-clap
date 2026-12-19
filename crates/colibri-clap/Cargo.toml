@@ -19,5 +19,5 @@ workspace = true
 
 [dev-dependencies]
 clack-host = "0.2.0"
-clack-extensions = { version = "0.2.0", features = ["clack-host", "params", "state", "audio-ports"] }
+clack-extensions = { version = "0.2.0", features = ["clack-host", "params", "state", "audio-ports", "note-ports", "timer", "log"] }
 colibri-rt-abi = { workspace = true, features = ["rt"] }

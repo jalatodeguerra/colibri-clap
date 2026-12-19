@@ -28,6 +28,29 @@ pub type Events = native.Events
 /// The instance's channels between the main-thread code and the audio code (atomic cells, the
 /// parameter values, the log). Main thread only; the processor cannot store it.
 pub type Link = native.Link
+
+// What the main thread holds of the rings and buffer slots it shares with the processor. They are
+// host classes with the operations of one end only, because the core `Ring[T]` and
+// `BufferSlot[T]` let the main thread `latch` or `pop` too, which would race the audio thread
+// (compiled code takes no per-end lock). A processor cannot store one: the activation refuses
+// every host object. The processor gets the core `Ring[T]` and `BufferSlot[T]` from `Link.ring_*`
+// and `Link.slot_*` in its constructor.
+
+/// The main thread's end of a ring of floats it pushes into (`link.producer_float`).
+pub type ProducerFloat = native.ProducerFloat
+pub type ProducerInt = native.ProducerInt
+pub type ProducerBool = native.ProducerBool
+/// The main thread's end of a ring of floats it pops from (`link.consumer_float`).
+pub type ConsumerFloat = native.ConsumerFloat
+pub type ConsumerInt = native.ConsumerInt
+pub type ConsumerBool = native.ConsumerBool
+/// The main thread's end of a buffer slot of `f32` buffers: `publish` and `collect`
+/// (`link.slot_writer_f32`).
+pub type SlotWriterF32 = native.SlotWriterF32
+pub type SlotWriterFloat = native.SlotWriterFloat
+pub type SlotWriterI32 = native.SlotWriterI32
+pub type SlotWriterInt = native.SlotWriterInt
+pub type SlotWriterU8 = native.SlotWriterU8
 /// The parameter values `Plugin.save` reads.
 pub type ParamReader = native.ParamReader
 /// The parameter values `Plugin.load` writes.
@@ -70,10 +93,14 @@ pub struct ActivateConfig {
     pub out_channels: int
 }
 
-/// The audio ports a plugin declares: always one main input and one main output of the same
-/// width (the host decides the width, 1 to 64 channels), and optionally a sidechain input.
+/// The ports a plugin declares: always one main audio input and one main output of the same
+/// width (the host decides the width, 1 to 64 channels), optionally a sidechain input, and
+/// optionally one note input port (an instrument, or an effect that plays on notes). The note
+/// port takes CLAP note events and MIDI (CLAP preferred); `Events` has both as `NOTE_ON`,
+/// `NOTE_OFF`, `CC`, `BEND` and `PRESSURE`.
 pub struct Ports {
     pub sidechain: bool
+    pub notes: bool = false
 }
 
 // ---- constants ----
@@ -85,6 +112,13 @@ pub const CONTINUE_IF_NOT_QUIET = 1
 pub const TAIL = 2
 pub const SLEEP = 3
 
+// `Plugin.split_blocks_at_params`: the shortest part, when it is turned on without a choice
+pub const DEFAULT_MIN_CHUNK = 32
+
+// The end of a `Ring` the processor holds (`Link.ring_float` and the others, in `make`)
+pub const PRODUCER = 1
+pub const CONSUMER = 2
+
 // `ParamInfo.flags`
 pub const AUTOMATABLE = 1
 pub const STEPPED = 2
@@ -93,6 +127,10 @@ pub const READONLY = 8
 
 // `Events.kind(i)`
 pub const NOTE_ON = 1
+// A `NOTE_OFF` may carry key -1 (every note of its channel) and channel -1 (every channel): a
+// host's "all notes off", or a note ended by its id alone (the note id is not carried yet, so
+// such an off releases every voice). Do not index an array by `ev.key(i)` or `ev.channel(i)`
+// of a `NOTE_OFF` before checking for -1: the index faults.
 pub const NOTE_OFF = 2
 pub const PARAM = 3
 pub const CC = 4
@@ -118,7 +156,8 @@ pub interface Plugin {
     fn param_text(self, id: int, value: float) -> str => "{value}"
     /// The value a text means, or `none` when it means none.
     fn text_to_param(self, id: int, text: str) -> float? => none
-    /// Runs when the instance is created: set up `Link` cells, start timers.
+    /// Runs when the instance is created: set up `Link` cells, start timers, take the main
+    /// thread's ends of rings and buffer slots (`link.producer_*`, `consumer_*`, `slot_writer_*`).
     fn on_main(self, link: Link) {}
     /// Runs on the main thread's timer when the plugin asks for one.
     fn tick(self) {}
@@ -126,7 +165,14 @@ pub interface Plugin {
     fn latency(self) -> int => 0
     /// Frames of tail after the input stops.
     fn tail(self) -> int => 0
-    fn ports(self) -> Ports => Ports { sidechain: false }
+    /// Sample-accurate parameters by splitting: 0 (the default) is off; a number of frames
+    /// asks the host layer to call `process` for several parts of a block, cut at parameter
+    /// events, none shorter than that many frames (`clap.DEFAULT_MIN_CHUNK` is 32), and to
+    /// store each part's start value into `ParamValues` before its call. A call costs
+    /// something, hence the option is off by default. The `PARAM` events of a part are still
+    /// in its `Events`, at their frames.
+    fn split_blocks_at_params(self) -> int => 0
+    fn ports(self) -> Ports => Ports { sidechain: false, notes: false }
     /// The saved state. The default stores the parameter values.
     fn save(self, p: ParamReader) -> Bytes => native.state_from_params(p)
     /// Restores a saved state. The default restores the parameter values.
@@ -219,13 +265,16 @@ pub fn host_tail() -> int => current().plugin.tail()
 
 pub fn host_sidechain() -> bool => current().plugin.ports().sidechain
 
+pub fn host_notes() -> bool => current().plugin.ports().notes
+
+pub fn host_split_blocks_at_params() -> int => current().plugin.split_blocks_at_params()
+
 pub fn host_save(p: ParamReader) -> Bytes => current().plugin.save(p)
 
 pub fn host_load(data: Bytes, w: ParamWriter) -> Result[()] => current().plugin.load(data, w)
 
-/// Builds the processor for an activation and leaves it for the host layer (`native.hand_over`:
-/// Rust cannot call a function that returns an interface value, so the value goes through the
-/// Vm's host state).
+/// Builds the processor for an activation: the host layer takes it as a `Value` (`Vm::get_fn`
+/// accepts a function that returns an interface).
 pub fn host_make(
     sample_rate: float,
     min_frames: int,
@@ -233,7 +282,7 @@ pub fn host_make(
     in_channels: int,
     out_channels: int,
     link: Link,
-) {
+) -> Processor {
     let cfg = ActivateConfig {
         sample_rate: sample_rate,
         min_frames: min_frames,
@@ -241,7 +290,7 @@ pub fn host_make(
         in_channels: in_channels,
         out_channels: out_channels,
     }
-    native.hand_over(current().make(cfg, link))
+    return current().make(cfg, link)
 }
 
 // ---- for tests (`colibri test`, the interpreter) ----
@@ -271,6 +320,24 @@ pub fn test_config(sample_rate: float) -> ActivateConfig {
         in_channels: 2,
         out_channels: 2,
     }
+}
+
+/// Calls `make` the way the host does: the rings and slots it asks the link for are the
+/// processor's, and the host's checks of them run. An error names what is wrong. A link of a
+/// running plugin (the one `on_main` gets from the host) refuses it: only for a `test_link`.
+pub fn test_make(link: Link, make: fn(ActivateConfig, Link) -> Processor, cfg: ActivateConfig) -> Result[Processor] {
+    link.test_begin_make()
+    let p = make(cfg, link)
+    return match link.test_end_make() {
+        ok(_) => ok(p)
+        err(e) => err(e)
+    }
+}
+
+/// What the host does before each block: latches the buffer slots the processor asked for (and
+/// collects the buffers it gave back). Only for a `test_link`: a running plugin's link refuses it.
+pub fn test_latch(link: Link) {
+    link.test_latch()
 }
 
 /// The reader and writer over a link's parameters.

@@ -5,7 +5,7 @@
 //! `&self`); the shared type holds what both threads read (the parameter table and values, the
 //! fault record); the processor owns the [`Instance`] and the activation of the graph it runs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -19,14 +19,19 @@ use clack_extensions::audio_ports::{
 };
 use clack_extensions::latency::{PluginLatency, PluginLatencyImpl};
 use clack_extensions::log::{HostLog, LogSeverity};
-use clack_extensions::note_ports::{NotePortInfoWriter, PluginNotePorts, PluginNotePortsImpl};
+use clack_extensions::note_ports::{
+    NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts,
+    PluginNotePortsImpl,
+};
 use clack_extensions::params::{
     HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, ParamRescanFlags,
     PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
 };
 use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::tail::{PluginTail, PluginTailImpl, TailLength};
+use clack_extensions::timer::{HostTimer, PluginTimer, PluginTimerImpl, TimerId};
 use clack_plugin::events::Pckn;
+use clack_plugin::events::event_types::NoteExpressionType;
 use clack_plugin::events::event_types::{
     ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
 };
@@ -152,6 +157,7 @@ pub struct Shared<'a> {
     /// the host); the main thread logs it once for each activation.
     bad_buffers: BadBuffers,
     sidechain: bool,
+    notes: bool,
     object: usize,
 }
 
@@ -164,6 +170,49 @@ pub struct Main<'a> {
     program: RefCell<Program>,
     host_params: Option<HostParams>,
     host_log: Option<HostLog>,
+    host_timer: Option<HostTimer>,
+    /// The timer the plugin asked for, once the host has given one, and what the host refused.
+    timer: RefCell<TimerState>,
+    /// A failing `Plugin.tick` was logged since the last activation (later ones are not: a
+    /// timer that ticks every 20 ms would fill the log).
+    tick_failure_logged: Cell<bool>,
+}
+
+/// What the instance's timer is, and what the host refused: the data of [`TimerState::plan`].
+#[derive(Default)]
+struct TimerState {
+    /// The timer the host gave: its id and its period.
+    registered: Option<(TimerId, u32)>,
+    /// A period the host refused. The same period is not asked for again (it would be refused
+    /// again, and logged again, at every pump).
+    refused: Option<u32>,
+}
+
+/// What `ensure_timer` does for the period the plugin wants now.
+#[derive(Debug, PartialEq, Eq)]
+enum TimerPlan {
+    Nothing,
+    /// Register a timer of this period.
+    Register(u32),
+    /// Unregister the timer and register one of this period (the plugin asked for another
+    /// period than the one registered, say after the default for buffer slots).
+    Replace(TimerId, u32),
+}
+
+impl TimerState {
+    fn plan(&self, wanted: Option<u32>) -> TimerPlan {
+        let Some(ms) = wanted else {
+            return TimerPlan::Nothing;
+        };
+        match self.registered {
+            Some((_, have)) if have == ms => TimerPlan::Nothing,
+            // the host refused this period already: the timer it has stays
+            Some(_) if self.refused == Some(ms) => TimerPlan::Nothing,
+            Some((id, _)) => TimerPlan::Replace(id, ms),
+            None if self.refused == Some(ms) => TimerPlan::Nothing,
+            None => TimerPlan::Register(ms),
+        }
+    }
 }
 
 impl Main<'_> {
@@ -188,6 +237,82 @@ impl Main<'_> {
     fn pump_program(&self) {
         let effects = self.program.borrow().take_effects();
         self.pump(effects);
+        self.ensure_timer();
+    }
+
+    /// Registers the one timer of the instance when the plugin asked for it (`Link.start_timer`,
+    /// or a buffer slot, which needs its returned buffers collected), and registers it again
+    /// when the plugin then asks for another period. A host without the timer extension, or
+    /// that refuses a period (once, in the log), leaves the plugin without `tick`; the buffers
+    /// are then collected on the host's main-thread callbacks and at the next `publish`.
+    fn ensure_timer(&self) {
+        let Some(timer) = &self.host_timer else {
+            return;
+        };
+        let wanted = self.program.borrow().timer_ms();
+        let plan = self.timer.borrow().plan(wanted);
+        // The period of the timer a replacement takes down, to put it back if the host refuses
+        // the new one: the plugin keeps the timer it had.
+        let mut had = None;
+        let ms = match plan {
+            TimerPlan::Nothing => return,
+            TimerPlan::Register(ms) => ms,
+            TimerPlan::Replace(old, ms) => {
+                had = self.timer.borrow().registered.map(|(_, p)| p);
+                let _ = timer.unregister_timer(&self.host, old);
+                self.timer.borrow_mut().registered = None;
+                ms
+            }
+        };
+        match timer.register_timer(&self.host, ms) {
+            Ok(id) => self.timer.borrow_mut().registered = Some((id, ms)),
+            Err(e) => {
+                self.timer.borrow_mut().refused = Some(ms);
+                let kept = had.and_then(|old_ms| {
+                    let id = timer.register_timer(&self.host, old_ms).ok()?;
+                    self.timer.borrow_mut().registered = Some((id, old_ms));
+                    Some(old_ms)
+                });
+                let what = match (kept, had) {
+                    (Some(old_ms), _) => format!("the timer of {old_ms} ms stays"),
+                    (None, Some(_)) => "the old timer could not be registered again either".into(),
+                    (None, None) => "the plugin's tick will not run".into(),
+                };
+                self.log(
+                    LogSeverity::Warning,
+                    &format!("no timer of {ms} ms ({e}): {what}"),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for Main<'_> {
+    fn drop(&mut self) {
+        let registered = self.timer.borrow_mut().registered.take();
+        if let (Some(timer), Some((id, _))) = (&self.host_timer, registered) {
+            let _ = timer.unregister_timer(&self.host, id);
+        }
+    }
+}
+
+/// The host's timer: the plugin's `tick`, and the buffers the audio side gave back are freed.
+impl PluginTimerImpl for Main<'_> {
+    fn on_timer(&self, timer_id: TimerId) {
+        if self.timer.borrow().registered.map(|(id, _)| id) != Some(timer_id) {
+            return;
+        }
+        let ticked = self.program.borrow_mut().tick();
+        if let Err(e) = ticked
+            && !self.tick_failure_logged.replace(true)
+        {
+            self.log(
+                LogSeverity::PluginMisbehaving,
+                &format!("{e} (further failures of tick are not logged until the plugin is activated again)"),
+            );
+        }
+        self.program.borrow().collect();
+        self.pump_program();
     }
 }
 
@@ -213,6 +338,7 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {
                 "the host gave audio buffers the plugin cannot use (no 32-bit data, or over 64 channels): its output is silent",
             );
         }
+        self.program.borrow().collect();
         self.pump_program();
     }
 }
@@ -258,12 +384,23 @@ impl PluginAudioPortsImpl for Main<'_> {
     }
 }
 
+/// One note input port, in both dialects, CLAP preferred; no note output (note-end events and
+/// MIDI out are phase 2). A plugin without `Ports.notes` declares none.
 impl PluginNotePortsImpl for Main<'_> {
-    fn count(&self, _is_input: bool) -> u32 {
-        0
+    fn count(&self, is_input: bool) -> u32 {
+        u32::from(is_input && self.shared.notes)
     }
 
-    fn get(&self, _index: u32, _is_input: bool, _writer: &mut NotePortInfoWriter) {}
+    fn get(&self, index: u32, is_input: bool, writer: &mut NotePortInfoWriter) {
+        if index == 0 && is_input && self.shared.notes {
+            writer.set(&NotePortInfo {
+                id: ClapId::new(0),
+                name: b"Notes",
+                supported_dialects: NoteDialects::CLAP | NoteDialects::MIDI,
+                preferred_dialect: Some(NoteDialect::Clap),
+            });
+        }
+    }
 }
 
 impl PluginLatencyImpl for Main<'_> {
@@ -395,7 +532,8 @@ impl<S: ObjectSource> Plugin for ColibriPlugin<S> {
             .register::<PluginParams>()
             .register::<PluginState>()
             .register::<PluginLatency>()
-            .register::<PluginTail>();
+            .register::<PluginTail>()
+            .register::<PluginTimer>();
         #[cfg(feature = "alloc-audit")]
         builder.register::<crate::audit::AllocAudit>();
     }
@@ -422,17 +560,22 @@ impl<S: ObjectSource> ColibriPlugin<S> {
                     fault: FaultCell::default(),
                     bad_buffers: BadBuffers::new(),
                     sidechain: program.sidechain,
+                    notes: program.notes,
                     object: S::object() as usize,
                 };
                 Ok((shared, move |shared: &'a Shared<'a>| {
                     let host_params = host.get_extension::<HostParams>();
                     let host_log = host.get_extension::<HostLog>();
+                    let host_timer = host.get_extension::<HostTimer>();
                     let main = Main {
                         host,
                         shared,
                         program: RefCell::new(program),
                         host_params,
                         host_log,
+                        host_timer,
+                        timer: RefCell::default(),
+                        tick_failure_logged: Cell::new(false),
                     };
                     main.pump_program();
                     Ok(main)
@@ -480,6 +623,7 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
             )));
         }
         shared.bad_buffers.reset();
+        main.tick_failure_logged.set(false);
         let mut program = main.program.borrow_mut();
         // SAFETY: `S::object()` is the address of the linked record.
         let (inst, activation) = unsafe { program.activate(&cfg, S::object()) }.map_err(failure)?;
@@ -502,6 +646,8 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
         if let Some(activation) = self.activation.take() {
             main.program.borrow_mut().deactivate(activation);
         }
+        // What the audio side gave back is freed now: nothing latches any more.
+        main.program.borrow().collect();
         main.pump_program();
     }
 
@@ -562,6 +708,18 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
             output: events.output,
             table: &self.shared.table,
         };
+        // The only place a buffer slot is latched (design 8.4): once per host block, before the
+        // compiled code of any of its parts, never inside it. The activation latches every slot
+        // of the graph, the ones the processor made itself included (it holds their audio sides,
+        // so no other copy of a handle can). A slot another thread is on is skipped: the next
+        // block latches.
+        if !self.inst.is_faulted()
+            && let Some(a) = &self.activation
+        {
+            // SAFETY: this is the audio side of the activation (the host's `process` call), and
+            // no compiled code runs on the graph now: it runs only inside `process_block` below.
+            unsafe { a.latch_slots() };
+        }
         let result = self.inst.process_block(&block, &mut side);
         let status = self.finish(result);
         if let Some(out) = outs.first_mut() {
@@ -717,34 +875,7 @@ impl HostSide for ClapSide<'_, '_, '_> {
     }
 
     fn event(&self, i: u32) -> Option<Norm> {
-        let e = self.input.get(i)?;
-        let time = e.header().time();
-        match e.as_core_event()? {
-            CoreEventSpace::NoteOn(n) => {
-                let p = n.pckn();
-                events::note(NOTE_ON, time, p.raw_key(), p.raw_channel(), n.velocity())
-            }
-            CoreEventSpace::NoteOff(n) => {
-                let p = n.pckn();
-                events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), n.velocity())
-            }
-            CoreEventSpace::NoteChoke(n) => {
-                let p = n.pckn();
-                events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), 0.0)
-            }
-            CoreEventSpace::Midi(m) => events::midi(time, m.data()),
-            CoreEventSpace::ParamValue(p) => {
-                let index = self.table.index_of(p.param_id()?.get())?;
-                Some(Norm {
-                    kind: PARAM,
-                    time,
-                    id: index as i32,
-                    chan: 0,
-                    value: p.value(),
-                })
-            }
-            _ => None,
-        }
+        normalise(self.input.get(i)?, self.table)
     }
 
     fn push(&mut self, event: HostOut) {
@@ -768,6 +899,51 @@ impl HostSide for ClapSide<'_, '_, '_> {
     }
 }
 
+/// One CLAP event as the package's `Events` has it (real-time design 9.2): CLAP note events and
+/// MIDI (whichever dialect the host chose) become the same kinds. A note choke is a note off
+/// (velocity 0); a note on of velocity 0 in MIDI is a note off; a note on for any key (`-1`) is
+/// no note and is dropped, but a note off or choke for any key or channel (which is what an "all
+/// notes off", or a note addressed by its id alone, looks like) stays a `NOTE_OFF` with key or
+/// channel `-1` (see `events::note`); the pressure note expression is a `PRESSURE` of its key. Events
+/// the package has no kind for (other expressions, SysEx, MIDI 2, transport) are not passed on,
+/// and neither is a parameter event for a CLAP id the plugin does not have.
+fn normalise(e: &clack_plugin::events::UnknownEvent, table: &ParamTable) -> Option<Norm> {
+    let time = e.header().time();
+    match e.as_core_event()? {
+        CoreEventSpace::NoteOn(n) => {
+            let p = n.pckn();
+            events::note(NOTE_ON, time, p.raw_key(), p.raw_channel(), n.velocity())
+        }
+        CoreEventSpace::NoteOff(n) => {
+            let p = n.pckn();
+            events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), n.velocity())
+        }
+        CoreEventSpace::NoteChoke(n) => {
+            let p = n.pckn();
+            events::note(NOTE_OFF, time, p.raw_key(), p.raw_channel(), 0.0)
+        }
+        CoreEventSpace::NoteExpression(x) => {
+            if x.expression_type() != Some(NoteExpressionType::Pressure) {
+                return None;
+            }
+            let p = x.pckn();
+            events::key_pressure(time, p.raw_key(), p.raw_channel(), x.value())
+        }
+        CoreEventSpace::Midi(m) => events::midi(time, m.data()),
+        CoreEventSpace::ParamValue(p) => {
+            let index = table.index_of(p.param_id()?.get())?;
+            Some(Norm {
+                kind: PARAM,
+                time,
+                id: index as i32,
+                chan: 0,
+                value: p.value(),
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,6 +963,70 @@ mod tests {
             constant_mask: 0,
         };
         (buf, ptrs)
+    }
+
+    #[test]
+    fn the_timer_is_registered_once_replaced_for_another_period_and_a_refusal_is_remembered() {
+        let mut t = TimerState::default();
+        assert_eq!(t.plan(None), TimerPlan::Nothing);
+        assert_eq!(t.plan(Some(100)), TimerPlan::Register(100));
+        t.registered = Some((TimerId(7), 100));
+        assert_eq!(t.plan(Some(100)), TimerPlan::Nothing, "nothing to do");
+        assert_eq!(
+            t.plan(Some(20)),
+            TimerPlan::Replace(TimerId(7), 20),
+            "the plugin asked for another period after the default one"
+        );
+        // a host that refuses a period is not asked for it again at every pump
+        let r = TimerState {
+            refused: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(r.plan(Some(100)), TimerPlan::Nothing);
+        assert_eq!(
+            r.plan(Some(20)),
+            TimerPlan::Register(20),
+            "another period is a new ask"
+        );
+        // a refused replacement leaves the old timer registered and is not tried again
+        let kept = TimerState {
+            registered: Some((TimerId(7), 100)),
+            refused: Some(20),
+        };
+        assert_eq!(kept.plan(Some(20)), TimerPlan::Nothing);
+        assert_eq!(kept.plan(Some(50)), TimerPlan::Replace(TimerId(7), 50));
+    }
+
+    #[test]
+    fn a_note_off_or_choke_for_any_key_or_channel_is_a_wildcard_note_off() {
+        use clack_plugin::events::event_types::{NoteChokeEvent, NoteOffEvent, NoteOnEvent};
+        use clack_plugin::events::{Match, Pckn};
+        let table = ParamTable::from_lists(&[], &[]).unwrap();
+        let off = |p: Pckn| {
+            let e = NoteOffEvent::new(5, p, 0.5);
+            normalise(e.as_unknown(), &table).map(|n| (n.kind, n.id, n.chan, n.value))
+        };
+        assert_eq!(
+            off(Pckn::new(0u16, 2u16, 60u16, 1u32)),
+            Some((2, 60, 2, 0.5))
+        );
+        assert_eq!(off(Pckn::match_all()), Some((2, -1, -1, 0.5)), "all notes");
+        assert_eq!(
+            off(Pckn::new(0u16, 3u16, Match::All, Match::All)),
+            Some((2, -1, 3, 0.5)),
+            "all the notes of channel 3"
+        );
+        assert_eq!(
+            off(Pckn::new(0u16, Match::All, 61u16, Match::All)),
+            Some((2, 61, -1, 0.5)),
+            "key 61 on every channel"
+        );
+        let choke = NoteChokeEvent::new(9, Pckn::match_all());
+        let n = normalise(choke.as_unknown(), &table).expect("a choke of everything");
+        assert_eq!((n.kind, n.id, n.chan, n.value), (2, -1, -1, 0.0));
+        // a note on is for one key
+        let on = NoteOnEvent::new(1, Pckn::match_all(), 1.0);
+        assert!(normalise(on.as_unknown(), &table).is_none());
     }
 
     #[test]
@@ -829,5 +1069,88 @@ mod tests {
         assert!(!b.report() && !b.take(), "and not again while it persists");
         b.reset();
         assert!(b.report() && b.take(), "a new activation reports again");
+    }
+
+    fn table() -> ParamTable {
+        ParamTable::from_lists(
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 77.0],
+            &["P".to_string(), String::new()],
+        )
+        .unwrap()
+    }
+
+    fn norm(e: &impl AsRef<clack_plugin::events::UnknownEvent>) -> Option<Norm> {
+        normalise(e.as_ref(), &table())
+    }
+
+    #[test]
+    fn clap_note_events_become_notes() {
+        use clack_plugin::events::event_types::{NoteChokeEvent, NoteOffEvent, NoteOnEvent};
+        let on = norm(&NoteOnEvent::new(
+            5,
+            Pckn::new(0u16, 2u16, 60u16, 7u32),
+            0.5,
+        ))
+        .unwrap();
+        assert_eq!(
+            (on.kind, on.time, on.id, on.chan, on.value),
+            (NOTE_ON, 5, 60, 2, 0.5)
+        );
+        let off = norm(&NoteOffEvent::new(
+            6,
+            Pckn::new(0u16, 2u16, 60u16, 7u32),
+            0.25,
+        ))
+        .unwrap();
+        assert_eq!((off.kind, off.id, off.value), (NOTE_OFF, 60, 0.25));
+        let choke = norm(&NoteChokeEvent::new(7, Pckn::new(0u16, 2u16, 60u16, 7u32))).unwrap();
+        assert_eq!((choke.kind, choke.id, choke.value), (NOTE_OFF, 60, 0.0));
+        // a wildcard key is no note on, but a note off or choke of every note stays one
+        assert_eq!(norm(&NoteOnEvent::new(0, Pckn::match_all(), 1.0)), None);
+        let all = norm(&NoteChokeEvent::new(0, Pckn::match_all())).unwrap();
+        assert_eq!((all.kind, all.id, all.chan), (NOTE_OFF, -1, -1));
+    }
+
+    #[test]
+    fn midi_events_become_notes_controllers_bend_and_pressure() {
+        use clack_plugin::events::event_types::MidiEvent;
+        let m = |t, d| norm(&MidiEvent::new(t, 0, d));
+        assert_eq!(m(1, [0x90, 64, 100]).unwrap().kind, NOTE_ON);
+        assert_eq!(m(1, [0x90, 64, 0]).unwrap().kind, NOTE_OFF);
+        assert_eq!(m(1, [0x80, 64, 0]).unwrap().kind, NOTE_OFF);
+        assert_eq!(m(2, [0xB0, 74, 127]).unwrap().kind, events::CC);
+        assert_eq!(m(3, [0xE0, 0, 127]).unwrap().kind, events::BEND);
+        assert_eq!(m(3, [0xD0, 9, 0]).unwrap().kind, events::PRESSURE);
+        assert_eq!(m(3, [0xA0, 60, 9]).unwrap().id, 60);
+        assert_eq!(m(3, [0xC0, 1, 0]), None, "program change");
+    }
+
+    #[test]
+    fn pressure_expressions_and_parameter_events() {
+        use clack_plugin::events::event_types::{NoteExpressionEvent, ParamValueEvent};
+        let p = Pckn::new(0u16, 1u16, 62u16, 0u32);
+        let pr = norm(&NoteExpressionEvent::new(
+            9,
+            p,
+            NoteExpressionType::Pressure,
+            0.75,
+        ))
+        .unwrap();
+        assert_eq!(
+            (pr.kind, pr.time, pr.id, pr.chan, pr.value),
+            (events::PRESSURE, 9, 62, 1, 0.75)
+        );
+        let vol = NoteExpressionEvent::new(9, p, NoteExpressionType::Volume, 0.75);
+        assert_eq!(norm(&vol), None, "other expressions are not passed on");
+        let v = norm(&ParamValueEvent::new(
+            4,
+            ClapId::new(77),
+            Pckn::match_all(),
+            0.5,
+        ))
+        .unwrap();
+        assert_eq!((v.kind, v.id, v.value), (PARAM, 0, 0.5));
+        let unknown = ParamValueEvent::new(4, ClapId::new(5), Pckn::match_all(), 0.5);
+        assert_eq!(norm(&unknown), None, "an unknown parameter is dropped");
     }
 }

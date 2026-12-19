@@ -64,3 +64,40 @@ fn the_plugin_has_no_latency_or_tail() {
     assert!(p.tick().is_ok());
     assert_eq!(p.take_effects(), Default::default());
 }
+
+fn example(name: &str) -> Program {
+    let mut vm = new_vm(Default::default()).expect("a vm");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .join(name);
+    vm.load_package(&dir)
+        .unwrap_or_else(|e| panic!("loading the {name} example: {e}"));
+    vm.run_main().expect("main");
+    Program::new(vm, Vec::new()).expect("the program")
+}
+
+#[test]
+fn the_synth_has_a_note_port_and_no_split_and_the_gain_neither() {
+    let p = example("synth");
+    assert_eq!(p.descriptor.id, "dev.colibri.synth");
+    assert_eq!(p.table.len(), 3);
+    assert!(p.notes);
+    assert_eq!(p.min_chunk, 0);
+    assert_eq!(p.timer_ms(), None);
+    let g = gain();
+    assert!(!g.notes);
+    assert_eq!(g.min_chunk, 0);
+}
+
+#[test]
+fn the_wavetable_asks_for_a_timer_splitting_and_makes_its_channels_on_main() {
+    let mut p = example("wavetable");
+    assert_eq!(p.min_chunk, 32);
+    assert_eq!(p.timer_ms(), Some(20), "start_timer in on_main");
+    // a tick publishes into the slot made in on_main; nothing is lost without a processor
+    for _ in 0..30 {
+        p.tick().expect("tick");
+        p.collect();
+    }
+    assert_eq!(p.take_effects(), Default::default());
+}

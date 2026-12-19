@@ -1,0 +1,31 @@
+// A plugin whose `on_main` calls a test helper of the link: a running plugin's link refuses it
+// (it would latch the slots the audio thread reads, from the main thread).
+import clap
+
+class Fixture {}
+
+impl clap.Plugin for Fixture {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor { id: "dev.colibri.fixture", name: "Fixture", vendor: "colibri-clap", features: ["audio-effect"] }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] => []
+
+    fn on_main(self, link: clap.Link) {
+        link.slot_writer_f32("t")
+        link.test_latch()
+    }
+}
+
+class Proc {}
+
+impl clap.Processor for Proc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int => clap.CONTINUE
+}
+
+fn make(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor => Proc {}
+
+fn main() {
+    clap.export(Fixture {}, make)
+}

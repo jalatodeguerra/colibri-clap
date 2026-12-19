@@ -78,6 +78,11 @@ pub struct Instance {
     /// The events of the host block not yet delivered: `EVENT_CAP + 1` of them at most.
     pub(crate) window: Vec<Norm>,
     pub(crate) window_times: Vec<u32>,
+    /// Whether each event of the window is a parameter event.
+    pub(crate) window_param: Vec<bool>,
+    /// `Plugin.split_blocks_at_params`: the shortest part a cut at a parameter event leaves; 0 is
+    /// the option off.
+    pub(crate) min_chunk: u32,
 
     pub(crate) rt: RtTableBuf,
     /// A copy of the activation's const table (`io.consts` points here).
@@ -100,6 +105,7 @@ impl Instance {
         consts: Vec<ConstEntry>,
         params: ParamValues,
         sample_rate: f64,
+        min_chunk: u32,
     ) -> Box<Instance> {
         let nparams = params.len();
         let mut inst = Box::new(Instance {
@@ -128,6 +134,8 @@ impl Instance {
             out_flags: vec![0; nparams],
             window: Vec::with_capacity(EVENT_CAP + 1),
             window_times: Vec::with_capacity(EVENT_CAP + 1),
+            window_param: Vec::with_capacity(EVENT_CAP + 1),
+            min_chunk,
             rt,
             consts,
             faulted: false,

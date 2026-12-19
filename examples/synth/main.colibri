@@ -1,0 +1,349 @@
+// A small polyphonic synth written only in Colibri: eight voices of a sine or a saw with an
+// attack and a linear release, three parameters, note input in both CLAP dialects. The events
+// are handled sample-accurately: a note or a parameter change takes effect at its own frame.
+import clap
+import math
+
+const VOICES = 8
+const DECAY = 0                      // parameter indices
+const WAVE = 1
+const LEVEL = 2
+const TWO_PI = 6.283185307179586
+
+// ---- main thread: description, parameters, text ----
+class Synth {}
+
+impl clap.Plugin for Synth {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor {
+            id: "dev.colibri.synth",
+            name: "Colibri Synth",
+            vendor: "colibri-clap",
+            description: "An eight-voice synth written only in Colibri",
+            features: ["instrument", "synthesizer", "stereo"],
+        }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] {
+        return [
+            clap.ParamInfo { id: DECAY, name: "Decay", min: 0.01, max: 2.0, default: 0.4, flags: clap.AUTOMATABLE },
+            clap.ParamInfo { id: WAVE, name: "Wave", min: 0.0, max: 1.0, default: 0.0, flags: clap.STEPPED | clap.AUTOMATABLE },
+            clap.ParamInfo { id: LEVEL, name: "Level", min: 0.0, max: 1.0, default: 0.5, flags: clap.AUTOMATABLE },
+        ]
+    }
+
+    fn param_text(self, id: int, value: float) -> str {
+        if id == WAVE {
+            return if value > 0.5 { "Saw" } else { "Sine" }
+        }
+        if id == DECAY {
+            return "{value:.2} s"
+        }
+        return "{value:.2}"
+    }
+
+    fn ports(self) -> clap.Ports => clap.Ports { sidechain: false, notes: true }
+
+    // `save` and `load` are not written: the default stores and restores the parameter values.
+}
+
+// ---- audio thread: everything reachable from `process` is @realtime ----
+// The voices are kept as structure of arrays, allocated once in `new_voices`.
+class Voices {
+    sr: float
+    params: ParamValues
+    gate: Buffer[int]                // 1 while the key is held
+    key: Buffer[int]
+    phase: Buffer[float]
+    inc: Buffer[float]               // phase increment per frame
+    env: Buffer[float]
+    amp: Buffer[float]
+    age: Buffer[int]                 // the order of the note ons, for stealing
+    clock: int = 0
+    decay_v: float = 0.4             // parameter values, set at block start and by PARAM events
+    wave_v: float = 0.0
+    level_v: float = 0.5
+}
+
+fn new_voices(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor {
+    return Voices {
+        sr: cfg.sample_rate,
+        params: link.params(),
+        gate: Buffer[int](VOICES),
+        key: Buffer[int](VOICES),
+        phase: Buffer[float](VOICES),
+        inc: Buffer[float](VOICES),
+        env: Buffer[float](VOICES),
+        amp: Buffer[float](VOICES),
+        age: Buffer[int](VOICES),
+    }
+}
+
+impl Voices {
+    /// Starts a note on a silent voice, or steals the oldest one.
+    @realtime
+    fn note_on(self, key: int, vel: float) {
+        let mut v = 0
+        let mut oldest = self.age[0]
+        for i in 0..VOICES {
+            if self.env[i] == 0.0 && self.gate[i] == 0 {
+                v = i
+                oldest = -1
+                break
+            }
+            if self.age[i] < oldest {
+                oldest = self.age[i]
+                v = i
+            }
+        }
+        self.clock += 1
+        self.key[v] = key
+        self.gate[v] = 1
+        self.age[v] = self.clock
+        self.phase[v] = 0.0
+        self.amp[v] = 0.2 + 0.3 * vel
+        self.inc[v] = 440.0 * math.pow(2.0, float(key - 69) / 12.0) / self.sr
+    }
+
+    /// Releases the voices of `key`; key -1 is "all notes" (the synth has one channel).
+    @realtime
+    fn note_off(self, key: int) {
+        for i in 0..VOICES {
+            if self.gate[i] == 1 && (key < 0 || self.key[i] == key) {
+                self.gate[i] = 0
+            }
+        }
+    }
+
+    @realtime
+    fn set_param(self, id: int, v: float) {
+        if id == DECAY {
+            self.decay_v = v
+        } else if id == WAVE {
+            self.wave_v = v
+        } else if id == LEVEL {
+            self.level_v = v
+        }
+    }
+
+    /// Adds the voices into frames `from` to `to` of both channels.
+    @realtime
+    fn render(self, l: SliceMut[f32], r: SliceMut[f32], from: int, to: int) {
+        let saw = self.wave_v > 0.5
+        let rel = 1.0 / (self.decay_v * self.sr)
+        let level = self.level_v
+        for v in 0..VOICES {
+            if self.gate[v] == 0 && self.env[v] <= 0.0 {
+                continue
+            }
+            let mut ph = self.phase[v]
+            let mut e = self.env[v]
+            let inc = self.inc[v]
+            let amp = self.amp[v] * level
+            let on = self.gate[v] == 1
+            for i in from..to {
+                ph += inc
+                if ph >= 1.0 {
+                    ph -= 1.0
+                }
+                let s = if saw { 2.0 * ph - 1.0 } else { math.sin(TWO_PI * ph) }
+                if on {
+                    e += (1.0 - e) * 0.002              // attack
+                } else {
+                    e -= rel                            // release
+                    if e <= 0.0 {
+                        e = 0.0
+                    }
+                }
+                let y = s * e * amp
+                l[i] = f32(float(l[i]) + y)
+                r[i] = f32(float(r[i]) + y)
+            }
+            self.phase[v] = ph
+            self.env[v] = e
+        }
+    }
+
+    /// Whether any voice still sounds.
+    @realtime
+    fn active(self) -> bool {
+        for v in 0..VOICES {
+            if self.gate[v] == 1 || self.env[v] > 0.0 {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+impl clap.Processor for Voices {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int {
+        self.decay_v = self.params.get(DECAY)            // the values at the start of the block
+        self.wave_v = self.params.get(WAVE)
+        self.level_v = self.params.get(LEVEL)
+        let l = io.output(0)
+        let r = io.output(1)
+        let n = io.frames()
+        for i in 0..n {
+            l[i] = f32(0.0)
+            r[i] = f32(0.0)
+        }
+        let count = ev.count()
+        let mut pos = 0
+        let mut e = 0
+        // Also runs for a part with no frames: its events still have to be handled.
+        while pos < n || e < count {
+            while e < count && ev.time(e) <= pos {
+                let kind = ev.kind(e)
+                if kind == clap.NOTE_ON {
+                    self.note_on(ev.key(e), ev.velocity(e))
+                } else if kind == clap.NOTE_OFF {
+                    self.note_off(ev.key(e))
+                } else if kind == clap.PARAM {
+                    self.set_param(ev.param_id(e), ev.param_value(e))   // from this frame on
+                }
+                e += 1
+            }
+            let end = if e < count { ev.time(e) } else { n }
+            if end > pos {
+                self.render(l, r, pos, end)
+            }
+            pos = end
+        }
+        if self.active() {
+            return clap.CONTINUE
+        }
+        return clap.CONTINUE_IF_NOT_QUIET
+    }
+}
+
+fn main() {
+    clap.export(Synth {}, new_voices)
+}
+
+// ---- tests (in the interpreter: `colibri test examples/synth`) ----
+
+fn voices(sr: float) -> Voices {
+    let link = clap.test_link(3)
+    let params = link.params()
+    params.set(DECAY, 0.4)
+    params.set(WAVE, 0.0)
+    params.set(LEVEL, 0.5)
+    return Voices {
+        sr: sr,
+        params: params,
+        gate: Buffer[int](VOICES),
+        key: Buffer[int](VOICES),
+        phase: Buffer[float](VOICES),
+        inc: Buffer[float](VOICES),
+        env: Buffer[float](VOICES),
+        amp: Buffer[float](VOICES),
+        age: Buffer[int](VOICES),
+    }
+}
+
+test "a note on at a frame is silent before it and sounds from it" {
+    let v = voices(48000.0)
+    let io = clap.test_io(64, 2, 2)
+    let ev = clap.test_events()
+    ev.test_push(clap.NOTE_ON, 20, 69, 0, 1.0)
+    assert_eq(v.process(io, ev), clap.CONTINUE)
+    for i in 0..20 {
+        assert_eq(io.test_output(0, i), 0.0)
+        assert_eq(io.test_output(1, i), 0.0)
+    }
+    assert(io.test_output(0, 20) != 0.0, "sound at frame 20")
+}
+
+test "a parameter event changes the level from its frame" {
+    let v = voices(48000.0)
+    let io = clap.test_io(64, 2, 2)
+    let ev = clap.test_events()
+    ev.test_push(clap.NOTE_ON, 0, 60, 0, 1.0)
+    ev.test_push(clap.PARAM, 30, LEVEL, 0, 0.0)
+    v.process(io, ev)
+    assert(io.test_output(0, 29) != 0.0, "still sounding at 29")
+    for i in 30..64 {
+        assert_eq(io.test_output(0, i), 0.0)
+    }
+}
+
+test "a note off lets the voice release to silence" {
+    let v = voices(1000.0)
+    v.params.set(DECAY, 0.05)
+    let io = clap.test_io(8, 2, 2)
+    let ev = clap.test_events()
+    ev.test_push(clap.NOTE_ON, 0, 60, 0, 1.0)
+    assert_eq(v.process(io, ev), clap.CONTINUE)
+    let off = clap.test_events()
+    off.test_push(clap.NOTE_OFF, 0, 60, 0, 0.0)
+    v.process(io, off)
+    for k in 0..30 {
+        v.process(io, clap.test_events())
+    }
+    assert(!v.active(), "the voice has released")
+    assert_eq(v.process(io, clap.test_events()), clap.CONTINUE_IF_NOT_QUIET)
+}
+
+test "a note off for key -1 releases every voice" {
+    let v = voices(1000.0)
+    v.params.set(DECAY, 0.05)
+    let io = clap.test_io(8, 2, 2)
+    let ev = clap.test_events()
+    ev.test_push(clap.NOTE_ON, 0, 60, 0, 1.0)
+    ev.test_push(clap.NOTE_ON, 0, 64, 1, 1.0)
+    ev.test_push(clap.NOTE_ON, 0, 67, 2, 1.0)
+    v.process(io, ev)
+    let off = clap.test_events()
+    off.test_push(clap.NOTE_OFF, 0, -1, -1, 0.0)
+    v.process(io, off)
+    for k in 0..30 {
+        v.process(io, clap.test_events())
+    }
+    assert(!v.active(), "all the voices released")
+}
+
+test "a note off for a key leaves the other voices held" {
+    let v = voices(1000.0)
+    v.params.set(DECAY, 0.05)
+    let io = clap.test_io(8, 2, 2)
+    let ev = clap.test_events()
+    ev.test_push(clap.NOTE_ON, 0, 60, 0, 1.0)
+    ev.test_push(clap.NOTE_ON, 0, 64, 0, 1.0)
+    v.process(io, ev)
+    let off = clap.test_events()
+    off.test_push(clap.NOTE_OFF, 0, 60, 0, 0.0)
+    v.process(io, off)
+    for k in 0..30 {
+        v.process(io, clap.test_events())
+    }
+    assert(v.active(), "key 64 is still held")
+}
+
+test "a ninth note steals the oldest voice" {
+    let v = voices(48000.0)
+    let io = clap.test_io(16, 2, 2)
+    let ev = clap.test_events()
+    for k in 0..9 {
+        ev.test_push(clap.NOTE_ON, 0, 40 + k, 0, 1.0)
+    }
+    v.process(io, ev)
+    // key 40 (the oldest) is gone, key 48 took its voice
+    let mut seen48 = false
+    for i in 0..VOICES {
+        assert(v.key[i] != 40, "the oldest note was stolen")
+        if v.key[i] == 48 {
+            seen48 = true
+        }
+    }
+    assert(seen48, "the ninth note has a voice")
+}
+
+test "the description" {
+    let p = Synth {}
+    assert_eq(p.descriptor().id, "dev.colibri.synth")
+    assert_eq(p.params().len(), 3)
+    assert(p.ports().notes, "a note input port")
+    assert_eq(p.param_text(WAVE, 1.0), "Saw")
+}

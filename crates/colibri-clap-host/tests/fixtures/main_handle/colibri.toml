@@ -1,0 +1,5 @@
+[package]
+name = "main_handle"
+
+[dependencies]
+clap = { path = "../../../../../packages/clap" }

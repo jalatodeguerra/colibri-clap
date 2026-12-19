@@ -1,0 +1,5 @@
+[package]
+name = "main_handle_global"
+
+[dependencies]
+clap = { path = "../../../../../packages/clap" }

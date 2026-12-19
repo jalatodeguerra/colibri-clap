@@ -119,3 +119,38 @@ test "the defaults of a plugin" {
     assert_eq(p.tail(), 0)
     assert(!p.ports().sidechain, "no sidechain")
 }
+
+// ---- what the main thread and the processor share ----
+
+class Ends {
+    rx: Ring[float]
+    tx: Ring[int]
+    table: BufferSlot[f32]
+}
+
+impl clap.Processor for Ends {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int => clap.CONTINUE
+}
+
+fn make_ends(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor {
+    return Ends {
+        rx: link.ring_float("in", 4, clap.CONSUMER),
+        tx: link.ring_int("out", 4, clap.PRODUCER),
+        table: link.slot_f32("t"),
+    }
+}
+
+test "the main thread's ends and the processor's meet, and the main side can only do its end's work" {
+    let link = clap.test_link(1)
+    let to_audio = link.producer_float("in", 4)
+    let from_audio = link.consumer_int("out", 4)
+    let writer = link.slot_writer_f32("t")
+    let p = clap.test_make(link, make_ends, clap.test_config(48000.0)).expect("make")
+    assert(to_audio.try_push_from(0.5), "pushes")
+    assert_eq(to_audio.len(), 1)
+    assert_eq(from_audio.try_pop_or(-1), -1)
+    assert_eq(writer.publish([1.0, 2.0]).expect("publish"), false)
+    clap.test_latch(link)
+    assert_eq(writer.collect().expect("collect"), 0)
+}

@@ -1,0 +1,39 @@
+// A plugin whose processor takes the end of a ring that the main thread never asked for: `make`
+// returns a processor (that has a buffer slot as well, which is fine), and the host's check of
+// the ends after it fails.
+import clap
+
+class Fixture {
+    table: clap.SlotWriterF32? = none
+}
+
+impl clap.Plugin for Fixture {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor { id: "dev.colibri.fixture", name: "Fixture", vendor: "colibri-clap", features: ["audio-effect"] }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] => []
+
+    fn on_main(self, link: clap.Link) {
+        self.table = some(link.slot_writer_f32("table"))
+    }
+}
+
+class Proc {
+    table: BufferSlot[f32]
+    rx: Ring[float]
+}
+
+impl clap.Processor for Proc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int => clap.CONTINUE
+}
+
+fn make(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor => Proc {
+    table: link.slot_f32("table"),
+    rx: link.ring_float("lonely", 4, clap.CONSUMER),
+}
+
+fn main() {
+    clap.export(Fixture {}, make)
+}
