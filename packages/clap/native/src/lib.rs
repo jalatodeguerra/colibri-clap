@@ -569,6 +569,21 @@ impl LinkShared {
         self.channels.hold_audio_ends()
     }
 
+    /// Holds both ends of every ring of an activation that the link did not make (see
+    /// [`channels`]); `count` and `hold` are `Activation::ring_count` and
+    /// `Activation::hold_ring_end`. Call it before [`LinkShared::hold_audio_ends`].
+    pub fn hold_made_rings(
+        &self,
+        count: usize,
+        hold: &dyn Fn(
+            usize,
+            colibri_runtime::RingEnd,
+        )
+            -> Option<Result<colibri_runtime::RingEndHold, colibri_runtime::RingBusy>>,
+    ) -> Result<Vec<colibri_runtime::RingEndHold>, String> {
+        self.channels.hold_made_rings(count, hold)
+    }
+
     /// The buffer slots the processor asked for: what a link with no activation (a `test_link`)
     /// latches. A running plugin's slots are latched by the activation.
     pub fn audio_slots(&self) -> Vec<Arc<dyn channels::ErasedSlot>> {

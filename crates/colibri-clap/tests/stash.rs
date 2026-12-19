@@ -1,5 +1,5 @@
 //! Builds `examples/stash`: a plugin whose `make` keeps copies of the processor's buffer slot and
-//! of the processor's end of a ring in module values, and whose `tick` (the main thread) uses
+//! of the processor's end of a ring (and a ring of its own) in module values, and whose `tick` (the main thread) uses
 //! them. While the processor is active the core holds the slot's audio side and the host holds
 //! the ring end, so each use must fail "in use" on the main thread and the audio must go on, with
 //! no allocation. Needs Linux and `COLIBRI` (see `gain.rs`).
@@ -24,9 +24,16 @@ fn the_main_thread_cannot_use_the_processors_slot_or_ring_end_while_it_is_active
     let (entry, id) = load(&path, ID);
     let (mut inst, timers, logs) = instance_with_logs(&entry, &id);
     let timer = timers.0.lock().unwrap()[0].0;
-    // one tick in each of three activations (the host logs a failing tick once per activation):
-    // tick 1 `latch`es the stashed slot, tick 2 reads it, tick 3 pops the stashed ring end
-    let wanted = ["audio side", "audio side", "consumer end"];
+    // one tick in each of five activations (the host logs a failing tick once per activation):
+    // tick 1 `latch`es the stashed slot, tick 2 reads it, tick 3 pops the stashed ring end,
+    // tick 4 pops and tick 5 pushes the ring the processor made itself (both ends are held)
+    let wanted = [
+        "audio side",
+        "audio side",
+        "consumer end",
+        "consumer end",
+        "producer end",
+    ];
     for (k, what) in wanted.iter().enumerate() {
         let before = logs.0.lock().unwrap().len();
         let r = run_with_main(&mut inst, 6, &|_| vec![], true, &mut |inst, gate| {

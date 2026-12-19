@@ -5,7 +5,10 @@
 // tear an element. While the processor is active the core holds the audio side of the slot and
 // the host holds the processor's end of the ring: the first three ticks try, in turn,
 // `latch()` and `current()` on the stashed slot and `try_pop_or` on the stashed ring end, and
-// each must fail "in use" (the tick fails and the host logs it; the audio goes on). Before it
+// each must fail "in use" (the tick fails and the host logs it; the audio goes on). The
+// processor also makes a ring of its own (not through the link) and stashes it: the host cannot
+// know which end the processor uses, so it holds both, and tick 4 (`try_pop_or`) and tick 5
+// (`try_push_from`) on that ring must fail "in use" too. Before it
 // tries, every tick publishes a table (all samples 0.25) and sends its number, which the
 // processor plays: the left channel is the table, the right one `0.01 * tick`.
 import clap
@@ -17,6 +20,7 @@ const DRAIN = 16
 // the copies `make` leaves outside the processor
 let mut STASH_SLOTS: List[BufferSlot[f32]] = []
 let mut STASH_RINGS: List[Ring[float]] = []
+let mut STASH_OWN: List[Ring[float]] = []
 
 // ---- main thread ----
 class StashPlugin {
@@ -64,6 +68,14 @@ impl clap.Plugin for StashPlugin {
             let r = STASH_RINGS[STASH_RINGS.len() - 1]
             let v = r.try_pop_or(-1.0)
             assert(v < -2.0, "the stashed ring end popped from the main thread: {v}")
+        } else if self.ticks == 4 {
+            let r = STASH_OWN[STASH_OWN.len() - 1]
+            let v = r.try_pop_or(-1.0)
+            assert(v < -2.0, "the stashed own ring popped from the main thread: {v}")
+        } else if self.ticks == 5 {
+            let r = STASH_OWN[STASH_OWN.len() - 1]
+            let pushed = r.try_push_from(1.0)
+            assert(!pushed, "the stashed own ring was pushed from the main thread")
         }
     }
 }
@@ -72,6 +84,8 @@ impl clap.Plugin for StashPlugin {
 class StashProc {
     table: BufferSlot[f32]
     ticks_rx: Ring[float]
+    // made by the processor itself: no link, no main side
+    loop_ring: Ring[float]
     tick: float = 0.0
 }
 
@@ -80,7 +94,9 @@ fn new_stash(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor {
     let rx = link.ring_float("ticks", RING_CAP, clap.CONSUMER)
     STASH_SLOTS.push(table)
     STASH_RINGS.push(rx)
-    return StashProc { table: table, ticks_rx: rx }
+    let own_ring = Ring[float](capacity: 4)
+    STASH_OWN.push(own_ring)
+    return StashProc { table: table, ticks_rx: rx, loop_ring: own_ring }
 }
 
 impl clap.Processor for StashProc {
@@ -91,6 +107,12 @@ impl clap.Processor for StashProc {
             if v >= 0.0 {
                 self.tick = v
             }
+        }
+        // the processor's own ring, both ends: the audio thread uses them with no check
+        self.loop_ring.try_push_from(self.tick)
+        let echoed = self.loop_ring.try_pop_or(-1.0)
+        if echoed >= 0.0 {
+            self.tick = echoed
         }
         let t = self.table.current()
         let len = t.len()

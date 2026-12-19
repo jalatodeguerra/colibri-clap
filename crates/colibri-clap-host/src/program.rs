@@ -64,8 +64,9 @@ pub struct Program {
     f: Fns,
     link: Handle<Link>,
     shared: Rc<LinkShared>,
-    /// The processor's end of every ring it took, held while the graph is active: a copy of a
-    /// ring outside the graph cannot use that end from the main thread. Dropped after the audio
+    /// The processor's end of every ring it took through the link, and both ends of every ring it
+    /// made itself, held while the graph is active: a copy of a ring outside the graph cannot use
+    /// them from the main thread. Dropped after the audio
     /// side has stopped ([`Program::deactivate`]).
     holds: Vec<RingEndHold>,
     program_bytes: Vec<u8>,
@@ -301,7 +302,7 @@ impl Program {
         // through it, once per block); the ends of the rings the processor took are held here,
         // for as long as the graph is active.
         self.holds.clear();
-        match self.shared.hold_audio_ends() {
+        match self.hold_rings(&activation) {
             Ok(holds) => self.holds = holds,
             Err(message) => {
                 self.vm.deactivate(activation);
@@ -322,6 +323,19 @@ impl Program {
                 Err(message)
             }
         }
+    }
+
+    /// The holds of an activation's rings: both ends of the rings the processor made itself (the
+    /// main thread has no legitimate handle to them), then the processor's end of every ring it
+    /// took through the link.
+    fn hold_rings(&self, activation: &Activation) -> Result<Vec<RingEndHold>, String> {
+        let mut holds = self
+            .shared
+            .hold_made_rings(activation.ring_count(), &|i, end| {
+                activation.hold_ring_end(i, end)
+            })?;
+        holds.extend(self.shared.hold_audio_ends()?);
+        Ok(holds)
     }
 
     /// Runs the plugin's `make` and takes the processor it built. What `make` asks of the link is
