@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/colibri-clap-host"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/jalatodeguerra/colibri-clap"
+
+# The Colibri this repository builds against. Every Colibri crate is pinned to the same commit,
+# and CI builds the `colibri` tool (with the `aot` feature, for `colibri build-rt`) from it too:
+# a plugin's compiled object is only ever activated by the runtime of the colibri that built it.
+# To move to a newer Colibri, change the rev here and in `colibri-rev.txt` together.
+[workspace.dependencies]
+colibri-rt-abi = { git = "https://github.com/jalatodeguerra/Colibri", rev = "389ed1d5b5238f1c502b968d16c778ca691f7dcc" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
