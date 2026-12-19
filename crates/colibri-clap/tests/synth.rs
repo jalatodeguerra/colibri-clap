@@ -354,3 +354,29 @@ fn more_notes_than_voices_steal_and_nothing_hangs() {
     assert_eq!(peak(&r.out[29 * BLOCK..]), 0.0, "every note released");
     assert_eq!(r.allocs, 0);
 }
+
+#[test]
+fn a_host_reset_forgets_the_note_ids() {
+    let Some(path) = synth_clap() else { return };
+    let (entry, id) = load(&path, ID);
+    let mut inst = instance(&entry, &id);
+    let r = run_in_with(
+        &mut inst,
+        50,
+        &|b| match b {
+            0 => vec![In::Param(0, DECAY, 0.05)],
+            2 => vec![In::NoteOnId(0, 60, 7, 1.0)],
+            12 => vec![In::NoteOn(0, 60, 1.0)],
+            20 => vec![In::NoteOffId(0, 7)],
+            _ => vec![],
+        },
+        &Options {
+            resets: vec![10],
+            ..Options::default()
+        },
+    );
+    assert!(
+        peak(&r.out[45 * BLOCK..]) > 0.1,
+        "the off for an id from before the reset cut the new note on key 60"
+    );
+}

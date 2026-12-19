@@ -653,7 +653,8 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
 
     fn reset(&mut self) {
         // only a host reset ends the notes: `start_processing` also runs the reset, and a wake
-        // from sleep keeps its voices (and so their ids)
+        // from sleep keeps its voices (and so their ids). Armed here too, so the clear is audited.
+        let _audit = crate::audit::Armed::new();
         self.inst.forget_note_ids();
         self.run_reset();
     }
@@ -909,9 +910,9 @@ impl HostSide for ClapSide<'_, '_, '_> {
 /// notes off" looks like) stays a `NOTE_OFF` with key or channel `-1` (see `events::note`). One
 /// addressed by its note id alone keeps the id here and is resolved to its key and channel (or
 /// dropped) by `events::NoteIds` when the block takes it; the pressure note expression is a
-/// `PRESSURE` of its key. Events
-/// the package has no kind for (other expressions, SysEx, MIDI 2, transport) are not passed on,
-/// and neither is a parameter event for a CLAP id the plugin does not have.
+/// `PRESSURE` of its key. Events the package has no kind for (other expressions, SysEx, MIDI 2,
+/// transport) are not passed on, and neither is a parameter event for a CLAP id the plugin does
+/// not have.
 fn normalise(e: &clack_plugin::events::UnknownEvent, table: &ParamTable) -> Option<Norm> {
     let time = e.header().time();
     match e.as_core_event()? {

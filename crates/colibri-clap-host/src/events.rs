@@ -160,16 +160,16 @@ const FREE: IdSlot = IdSlot {
 /// - A **note on** adds an entry keyed by (id, key, channel). A host may reuse an id on several
 ///   keys (many send id 0 for every note): each key gets its own entry, and only an exact repeat
 ///   of all three updates its entry in place.
-/// - A **note off or choke with a key** is never dropped. The newest entry with its id, its key
-///   and, if it names one, its channel gives the channel that a `-1` is filled with. When no entry
-///   matches (an id the plugin never heard, or a key that was never started under it) the event
-///   passes unchanged. Then every entry on that key and channel is forgotten.
+/// - A **note off or choke with a key** is never dropped and passes as the host gave it: a `-1`
+///   channel stays "that key on every channel" (CLAP matches on every field), since one id on one
+///   key may sound on several channels. Then every entry on that key and channel is forgotten.
 /// - A **note off or choke with no key but an id** is resolved to the newest entry with that id
 ///   (and that channel, if it names one). It is dropped only when no entry matches (an id this
 ///   plugin never heard begin, or one already ended): it must not become "every note". Only a true
 ///   wildcard (id and key `-1`) stays "all notes".
-/// - A **pressure** note expression is resolved the same way, and does not end the note or forget
-///   an entry.
+/// - A **pressure** note expression is resolved to the newest entry with its id (and key and
+///   channel, where given), takes that entry's channel for a `-1` (it is for one voice), and does
+///   not end the note or forget an entry.
 ///
 /// Limits, all of them by design:
 /// - Two notes on the same key and channel with different ids cannot be told apart by compiled
@@ -236,10 +236,14 @@ impl NoteIds {
                 match self.find(e.note_id, e.id, e.chan) {
                     Some(i) => {
                         let (key, chan) = (self.slots[i].key, self.slots[i].chan);
-                        e.id = key;
-                        if e.chan < 0 {
+                        // only an event with no key is narrowed to its note's channel: a keyed
+                        // one with channel -1 means that key on every channel (CLAP matches on
+                        // every field, -1 is any), which may be more than one note with this id; a
+                        // pressure is for one voice, so it takes its note's channel
+                        if (e.id < 0 || e.kind == PRESSURE) && e.chan < 0 {
                             e.chan = chan;
                         }
+                        e.id = key;
                     }
                     // an id with no key that matches no note is no note this plugin knows
                     None if e.id < 0 => return None,
@@ -412,10 +416,12 @@ mod tests {
             .expect("a key that is given is never dropped");
         assert_eq!((r.id, r.chan), (61, -1), "and passes unchanged");
         assert_eq!(t.len(), 1, "the note on key 60 is still there");
-        let r = t
-            .resolve(off(10, 60, -1))
-            .expect("key given, channel filled");
-        assert_eq!((r.id, r.chan), (60, 1));
+        let r = t.resolve(off(10, 60, -1)).expect("key given: passed on");
+        assert_eq!(
+            (r.id, r.chan),
+            (60, -1),
+            "the key on every channel, as the host said"
+        );
         assert!(t.is_empty());
         t.resolve(on(20, 62, 3));
         let r = t
@@ -530,10 +536,21 @@ mod tests {
         t.resolve(on(0, 64, 0));
         assert_eq!(t.len(), 2);
         let r = t.resolve(off(0, 60, -1)).expect("never dropped");
-        assert_eq!((r.id, r.chan), (60, 0), "its own key, channel filled");
+        assert_eq!((r.id, r.chan), (60, -1), "its own key, every channel");
         assert_eq!(t.len(), 1);
         let r = t.resolve(off(0, 64, -1)).expect("never dropped");
-        assert_eq!((r.id, r.chan), (64, 0));
+        assert_eq!((r.id, r.chan), (64, -1));
+        assert!(t.is_empty());
+        // a keyed off for any channel stays for any channel: one id on one key on two channels
+        // is two notes, and the off is for both
+        t.resolve(on(0, 60, 0));
+        t.resolve(on(0, 60, 1));
+        let r = t.resolve(off(0, 60, -1)).expect("never dropped");
+        assert_eq!(
+            (r.id, r.chan),
+            (60, -1),
+            "not narrowed to the newest note's channel"
+        );
         assert!(t.is_empty());
         // an id-only off for an id that two keys share releases the newest only
         t.resolve(on(0, 60, 0));
