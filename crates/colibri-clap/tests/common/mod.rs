@@ -7,7 +7,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use clack_host::events::event_types::ParamValueEvent;
+use clack_host::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
 use clack_host::extensions::prelude::*;
 use clack_host::prelude::*;
 
@@ -150,6 +150,19 @@ pub struct Options {
     pub resets: Vec<usize>,
 }
 
+/// An input event the test host sends: the frame in the block and what happens there.
+#[derive(Clone, Copy, Debug)]
+pub enum In {
+    /// A parameter value: CLAP id and value.
+    Param(u32, u32, f64),
+    /// A CLAP note on: key and velocity.
+    NoteOn(u32, u16, f64),
+    /// A CLAP note off: key and velocity.
+    NoteOff(u32, u16, f64),
+    /// A MIDI message (the MIDI dialect).
+    Midi(u32, [u8; 3]),
+}
+
 /// Runs `blocks` blocks (on another thread: the audio thread), with `events(b)` as the input
 /// events of block `b` (`(frame, parameter id, value)`).
 pub fn run(
@@ -164,6 +177,34 @@ pub fn run_with(
     inst: &mut PluginInstance<Host>,
     blocks: usize,
     events: &(dyn Fn(usize) -> Vec<(u32, u32, f64)> + Sync),
+    options: &Options,
+) -> Run {
+    run_in_with(
+        inst,
+        blocks,
+        &|b| {
+            events(b)
+                .into_iter()
+                .map(|(t, id, v)| In::Param(t, id, v))
+                .collect()
+        },
+        options,
+    )
+}
+
+/// As `run`, with every kind of input event.
+pub fn run_in(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<In> + Sync),
+) -> Run {
+    run_in_with(inst, blocks, events, &Options::default())
+}
+
+pub fn run_in_with(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<In> + Sync),
     options: &Options,
 ) -> Run {
     let cfg = PluginAudioConfiguration {
@@ -202,13 +243,22 @@ pub fn run_with(
                     out_r[i] = 9.0;
                 }
                 ev_buf.clear();
-                for (t, id, v) in events(b) {
-                    ev_buf.push(&ParamValueEvent::new(
-                        t,
-                        ClapId::new(id),
-                        Pckn::match_all(),
-                        v,
-                    ));
+                for e in events(b) {
+                    match e {
+                        In::Param(t, id, v) => ev_buf.push(&ParamValueEvent::new(
+                            t,
+                            ClapId::new(id),
+                            Pckn::match_all(),
+                            v,
+                        )),
+                        In::NoteOn(t, key, v) => {
+                            ev_buf.push(&NoteOnEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
+                        }
+                        In::NoteOff(t, key, v) => {
+                            ev_buf.push(&NoteOffEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
+                        }
+                        In::Midi(t, data) => ev_buf.push(&MidiEvent::new(t, 0, data)),
+                    }
                 }
                 let in_events = InputEvents::from_buffer(&ev_buf);
                 out_ev_buf.clear();

@@ -1,0 +1,5 @@
+[package]
+name = "synth"
+
+[dependencies]
+clap = { path = "../../packages/clap" }
