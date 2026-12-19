@@ -329,13 +329,10 @@ impl Program {
     /// main thread has no legitimate handle to them), then the processor's end of every ring it
     /// took through the link.
     fn hold_rings(&self, activation: &Activation) -> Result<Vec<RingEndHold>, String> {
-        let mut holds = self
-            .shared
-            .hold_made_rings(activation.ring_count(), &|i, end| {
+        self.shared
+            .hold_activation_rings(activation.ring_count(), &|i, end| {
                 activation.hold_ring_end(i, end)
-            })?;
-        holds.extend(self.shared.hold_audio_ends()?);
-        Ok(holds)
+            })
     }
 
     /// Runs the plugin's `make` and takes the processor it built. What `make` asks of the link is
