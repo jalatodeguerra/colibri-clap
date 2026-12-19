@@ -5,7 +5,7 @@
 //! start, the out-event drain, faults, the status of several parts) are tested here with Rust
 //! functions standing in for compiled code, which have the same C signature.
 
-use colibri_rt_abi::{FAULT_SHIM_PANIC, Fault};
+use colibri_rt_abi::{FAULT_SHIM_PANIC, Fault, TransportBlock};
 
 use crate::blocks::plan_part;
 use crate::events::{Norm, PARAM};
@@ -182,8 +182,10 @@ impl Instance {
             self.io.frames = part.end - start;
             self.io.events.count = part.take as u32;
             self.io.out_events.len = 0;
-            if let Some(t) = &block.transport {
-                self.set_transport(t, start);
+            match &block.transport {
+                Some(t) => self.set_transport(t, start),
+                // The host sent none: nothing is valid, whatever an earlier block had.
+                None => self.io.transport = TransportBlock::default(),
             }
             // The values the host set at the start of the part are what `params.get` reads.
             for e in &self.window[..part.take] {
@@ -215,10 +217,10 @@ impl Instance {
             };
             if self.io.fault.code != 0 {
                 let f = self.io.fault;
-                return self.fail(block, host, start, f);
+                return self.fail(block, host, start, cursor, f);
             }
             if let Some(f) = fault {
-                return self.fail(block, host, start, f);
+                return self.fail(block, host, start, cursor, f);
             }
             self.drain(host, start);
             // The rest of the part's parameter events, unless compiled code set that parameter.
@@ -254,6 +256,10 @@ impl Instance {
     }
 
     /// Calls the compiled `reset` (if the processor has one that the object holds).
+    ///
+    /// The parameter output of a reset is dropped (the calls are no-ops, see `in_reset`): the
+    /// host can receive events only in a `process` or a `flush`, and a reset is neither. A
+    /// gesture that was open stays open (a reset does not end it: the code ends it later).
     pub fn reset(&mut self) -> Result<(), Fault> {
         let Some((f, hint)) = self.entries.reset else {
             return Ok(());
@@ -264,13 +270,18 @@ impl Instance {
         self.io.frames = 0;
         self.io.events.count = 0;
         self.io.out_events.len = 0;
+        self.io.transport = TransportBlock::default();
         self.io.budget = hint.for_call(0, 0);
         self.io.fault = Fault::default();
+        // A reset has no host block to put output in: `set_param`, `set_param_at`,
+        // `begin_gesture` and `end_gesture` do nothing during it (the shims check this flag).
+        self.in_reset = true;
         let (root, io) = (self.entries.root, self.io_ptr());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: as in `call_process`.
             unsafe { f(io, root) }
         }));
+        self.in_reset = false;
         let fault = match r {
             Ok(()) => self.io.fault,
             Err(_) => Fault {
@@ -282,8 +293,6 @@ impl Instance {
             self.faulted = true;
             return Err(fault);
         }
-        // reset may have called `set_param`: nobody listens, and the buffer starts empty again.
-        self.out_view().clear();
         Ok(())
     }
 
@@ -317,11 +326,26 @@ impl Instance {
         block: &BlockIo<'_>,
         host: &mut dyn HostSide,
         start: u32,
+        cursor: u32,
         fault: Fault,
     ) -> BlockResult {
         self.faulted = true;
         silence(block, 0);
         self.drain(host, start);
+        // The host's parameter events of the parts that did not run (and of the part that
+        // faulted) are still the host's values: store them, the last one of a parameter wins.
+        for e in &self.window {
+            if e.kind == PARAM {
+                self.params.set(e.id as usize, e.value);
+            }
+        }
+        for i in cursor..host.event_count() {
+            if let Some(e) = host.event(i)
+                && e.kind == PARAM
+            {
+                self.params.set(e.id as usize, e.value);
+            }
+        }
         let end = block.frames.saturating_sub(1);
         let mut view = self.out_view();
         for index in view.open_ids() {
@@ -329,6 +353,12 @@ impl Instance {
         }
         view.close_all();
         BlockResult::Fault(fault)
+    }
+
+    /// Forgets the gestures still open (at deactivate): the host can take no events then, so
+    /// there is nothing to end them with, and the next activation builds a new instance anyway.
+    pub fn forget_gestures(&mut self) {
+        self.out_view().close_all();
     }
 
     /// Whether a fault ended this instance's processing.
@@ -388,6 +418,10 @@ mod tests {
         /// Out-event calls made on every call: `(kind, id, value, frame)`; kind 1 value, 2
         /// begin, 3 end.
         out: Vec<(u8, i64, f64, i64)>,
+        /// The same, made by `reset`.
+        reset_out: Vec<(u8, i64, f64, i64)>,
+        /// `transport.valid` as each `process` call saw it.
+        valid: RefCell<Vec<u32>>,
         /// Fault on the call with this index.
         fault_on: Option<usize>,
         /// Copy input to output times this.
@@ -395,29 +429,40 @@ mod tests {
     }
 
     unsafe extern "C" fn fake_process(io: *mut IoBlock, root: usize) -> i64 {
-        // SAFETY: the tests pass the address of a live `Script`, and `io` is the instance's block.
-        let (s, b) = unsafe { (&*(root as *const Script), &mut *io) };
+        // SAFETY: the tests pass the address of a live `Script`. `io` is the instance's block;
+        // it is only read and written through the raw pointer, never kept as a reference across
+        // a shim call (the shims make their own reference to the instance).
+        let s = unsafe { &*(root as *const Script) };
         let n = s.calls.borrow().len();
-        let first = if b.events.count > 0 {
+        // SAFETY: `io` is live; `time` has `count` entries.
+        let (frames, count, out_channels, in_channels) = unsafe {
+            (
+                (*io).frames,
+                (*io).events.count,
+                (*io).out_channels,
+                (*io).in_channels,
+            )
+        };
+        let first = if count > 0 {
             // SAFETY: `time` has `count` entries.
-            unsafe { *b.events.time }
+            unsafe { *(*io).events.time }
         } else {
             u32::MAX
         };
         let p = s.params.as_ref().and_then(|p| p.get(0)).unwrap_or(f64::NAN);
-        s.calls
-            .borrow_mut()
-            .push((b.frames, b.events.count, first, p));
-        for c in 0..b.out_channels as usize {
-            for i in 0..b.frames as usize {
+        s.calls.borrow_mut().push((frames, count, first, p));
+        // SAFETY: as above.
+        s.valid.borrow_mut().push(unsafe { (*io).transport.valid });
+        for c in 0..out_channels as usize {
+            for i in 0..frames as usize {
                 // SAFETY: the pointers of the part hold `frames` samples.
                 unsafe {
-                    let x = if (c as u32) < b.in_channels {
-                        *(*b.inputs.add(c)).add(i)
+                    let x = if (c as u32) < in_channels {
+                        *(*io).inputs.add(c).read().add(i)
                     } else {
                         0.0
                     };
-                    *(*b.outputs.add(c)).add(i) = x * s.gain;
+                    *(*io).outputs.add(c).read().add(i) = x * s.gain;
                 }
             }
         }
@@ -433,8 +478,11 @@ mod tests {
             }
         }
         if s.fault_on == Some(n) {
-            b.fault.code = FAULT_BOUNDS;
-            b.fault.aux = 7;
+            // SAFETY: `io` is live and no reference to it exists.
+            unsafe {
+                (*io).fault.code = FAULT_BOUNDS;
+                (*io).fault.aux = 7;
+            }
             return 0;
         }
         *s.statuses.get(n).or(s.statuses.last()).unwrap_or(&0)
@@ -442,10 +490,21 @@ mod tests {
 
     unsafe extern "C" fn fake_reset(io: *mut IoBlock, root: usize) {
         // SAFETY: as above.
-        let (s, b) = unsafe { (&*(root as *const Script), &mut *io) };
-        s.calls
-            .borrow_mut()
-            .push((u32::MAX, b.events.count, 0, 0.0));
+        let s = unsafe { &*(root as *const Script) };
+        // SAFETY: as above.
+        let count = unsafe { (*io).events.count };
+        s.calls.borrow_mut().push((u32::MAX, count, 0, 0.0));
+        for (kind, id, v, frame) in &s.reset_out {
+            // SAFETY: the shims take the block of this call.
+            unsafe {
+                match kind {
+                    1 => shim_set_param_at(io, *id, *v, *frame),
+                    2 => shim_begin_gesture(io, *id),
+                    3 => shim_end_gesture(io, *id),
+                    _ => shim_set_param(io, *id, *v),
+                }
+            }
+        }
     }
 
     struct Rig {
@@ -513,6 +572,15 @@ mod tests {
     }
 
     fn run(r: &mut Rig, frames: u32, host: &mut Lists) -> (BlockResult, Vec<f32>, Vec<f32>) {
+        run_with(r, frames, host, None)
+    }
+
+    fn run_with(
+        r: &mut Rig,
+        frames: u32,
+        host: &mut Lists,
+        transport: Option<Transport>,
+    ) -> (BlockResult, Vec<f32>, Vec<f32>) {
         let input: Vec<f32> = (0..frames).map(|i| i as f32 + 1.0).collect();
         let mut out = vec![9.0f32; frames as usize];
         let (ins, outs) = ([input.as_ptr()], [out.as_mut_ptr()]);
@@ -522,7 +590,7 @@ mod tests {
             outputs: &outs,
             sidechain: &[],
             constant_mask: 0,
-            transport: None,
+            transport,
         };
         let res = r.inst.process_block(&block, host);
         (res, input, out)
@@ -794,5 +862,97 @@ mod tests {
         r.inst.flush(&h);
         assert_eq!(r.inst.params.get(0), Some(2.0));
         assert_eq!(r.inst.params.get(1), Some(3.0));
+    }
+
+    #[test]
+    fn a_block_with_no_transport_has_none_valid() {
+        let mut r = rig(Script::default(), 1);
+        let t = Transport {
+            flags: 0b1011,
+            tempo: 120.0,
+            beat_position: 4.0,
+            bar_start: 4.0,
+            sig_num: 4,
+            sig_den: 4,
+        };
+        run_with(&mut r, 8, &mut lists(vec![]), Some(t));
+        run_with(&mut r, 8, &mut lists(vec![]), None);
+        assert_eq!(r.script.valid.borrow().as_slice(), &[0b1011, 0]);
+    }
+
+    #[test]
+    fn the_parameter_output_of_a_reset_is_dropped_and_a_gesture_stays_as_it_was() {
+        let mut r = rig(
+            Script {
+                reset_out: vec![(2, 0, 0.0, 0), (1, 0, 0.5, 0), (0, 1, 0.75, 0)],
+                ..Script::default()
+            },
+            2,
+        );
+        r.inst.reset().unwrap();
+        assert_eq!(r.inst.io.out_events.len, 0);
+        assert_eq!(
+            (r.inst.io.out_events.open, r.inst.io.out_events.dropped),
+            (0, 0)
+        );
+        assert_eq!(r.inst.params.get(0), Some(0.0), "the value was not stored");
+        assert_eq!(r.inst.params.get(1), Some(0.0));
+        assert!(!r.inst.is_faulted());
+        // the next block carries nothing from it
+        let mut h = lists(vec![]);
+        run(&mut r, 8, &mut h);
+        assert!(h.out.is_empty(), "{:?}", h.out);
+        // a bad index in a reset is still a fault
+        let mut r = rig(
+            Script {
+                reset_out: vec![(1, 5, 0.5, 0)],
+                ..Script::default()
+            },
+            2,
+        );
+        assert!(r.inst.reset().is_err());
+    }
+
+    #[test]
+    fn a_gesture_open_at_the_end_is_forgotten_on_request() {
+        let mut r = rig(
+            Script {
+                out: vec![(2, 0, 0.0, 0)],
+                ..Script::default()
+            },
+            1,
+        );
+        run(&mut r, 8, &mut lists(vec![]));
+        assert_eq!(r.inst.io.out_events.open, 1);
+        r.inst.forget_gestures();
+        assert_eq!(r.inst.io.out_events.open, 0);
+        assert_eq!(r.inst.out_view().open_ids().count(), 0);
+    }
+
+    #[test]
+    fn the_host_values_of_the_parts_that_did_not_run_are_stored_when_a_part_faults() {
+        let mut r = rig(
+            Script {
+                fault_on: Some(1),
+                ..Script::default()
+            },
+            1,
+        );
+        // part 0 ends at frame 4; part 1 (events at 4 and one at 7) faults; the parameter events
+        // at frames 9 and 12 are in the part's window or still in the host's list.
+        let mut events = vec![note(1); 1024];
+        events.extend(vec![note(4); 1024]);
+        events.extend(vec![note(7); 1024]);
+        events.push(param(9, 0, 0.7));
+        events.push(param(12, 0, 0.9));
+        let mut h = lists(events);
+        let (res, ..) = run(&mut r, 16, &mut h);
+        assert!(matches!(res, BlockResult::Fault(_)), "{res:?}");
+        assert_eq!(r.script.calls.borrow().len(), 2);
+        assert_eq!(
+            r.inst.params.get(0),
+            Some(0.9),
+            "the last of the host's values"
+        );
     }
 }

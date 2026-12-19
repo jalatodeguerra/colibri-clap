@@ -83,6 +83,8 @@ pub struct Instance {
     /// A copy of the activation's const table (`io.consts` points here).
     pub(crate) consts: Vec<ConstEntry>,
     pub(crate) faulted: bool,
+    /// Set while the compiled `reset` runs: the parameter output calls are no-ops then.
+    pub(crate) in_reset: bool,
 }
 
 // SAFETY: the instance is built on the main thread and then used by one thread at a time (the
@@ -129,6 +131,7 @@ impl Instance {
             rt,
             consts,
             faulted: false,
+            in_reset: false,
         });
         inst.wire();
         inst
@@ -214,6 +217,9 @@ fn set_param_at(inst: &mut Instance, id: i64, value: f64, frame: i64) {
         bounds_fault(&mut inst.io, frames as u64, frame);
         return;
     }
+    if inst.in_reset {
+        return;
+    }
     let id = id as usize;
     inst.params.set(id, value);
     inst.touched[id] = 1;
@@ -223,6 +229,9 @@ fn set_param_at(inst: &mut Instance, id: i64, value: f64, frame: i64) {
 fn gesture(inst: &mut Instance, id: i64, begin: bool) {
     if id < 0 || id as usize >= inst.nparams {
         bounds_fault(&mut inst.io, inst.nparams as u64, id);
+        return;
+    }
+    if inst.in_reset {
         return;
     }
     let mut v = inst.out_view();

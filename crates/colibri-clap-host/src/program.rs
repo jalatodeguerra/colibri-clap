@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use colibri_clap_native::{Handoff, Link, LinkShared, ParamReader, ParamWriter};
 use colibri_pack::Pack;
-use colibri_rt_abi::object::ObjectView;
+use colibri_rt_abi::object::{Entry as ObjEntry, ObjectView};
 use colibri_rt_abi::rt::RtTableBuilder;
 use colibri_rt_abi::{FAULT_ASSERT, FAULT_BOUNDS, FAULT_PANIC, Fault, fault_name};
 use colibri_runtime::{Activation, Bytes, Entry, Fn, Handle, ParamValues, Vm, program_id};
@@ -273,6 +273,16 @@ impl Program {
     }
 }
 
+/// The `process` and the `reset` of the class whose entries have `key` (the activation's
+/// `entry_key`). A class with no `process` entry is an error: another class's `process` is never
+/// taken in its place.
+fn select_entries(view: &ObjectView<'_>, key: u64) -> Result<(ObjEntry, Option<ObjEntry>), String> {
+    let process = view.entry(key, ROLE_PROCESS).ok_or_else(|| {
+        format!("the compiled code has no `process` for the processor class that `make` returned (entry key {key})")
+    })?;
+    Ok((process, view.entry(key, ROLE_RESET)))
+}
+
 /// Selects the entries of the root's class and builds the table and the instance.
 fn build_instance(
     view: &ObjectView<'_>,
@@ -283,30 +293,12 @@ fn build_instance(
     let root = activation
         .root_addr()
         .ok_or_else(|| "the activated graph has no root".to_string())?;
-    // The root's class is not exposed by the activation (a core gap): the object holds the
-    // entries of every class that implements the interface, and exactly one class is the
-    // plugin's processor in M1.
-    let mut keys: Vec<u64> = view
-        .entries()
-        .filter(|e| e.role == ROLE_PROCESS)
-        .map(|e| e.key)
-        .collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let key = match keys.as_slice() {
-        [one] => *one,
-        [] => return Err("the compiled code has no `process`".to_string()),
-        _ => {
-            return Err(
-                "the compiled code has the `process` of more than one class; a plugin with several processor classes needs the root's class from the runtime"
-                    .to_string(),
-            );
-        }
-    };
-    let code = |role| -> Result<Option<(usize, colibri_rt_abi::BudgetHint)>, String> {
-        let Some(e) = view.entry(key, role) else {
-            return Ok(None);
-        };
+    // The entries of the class `make` returned: the object holds those of every class that
+    // implements the interface, each under the class's key, and the activation says which key
+    // is its root's.
+    let key = activation.entry_key();
+    let (process_entry, reset_entry) = select_entries(view, key)?;
+    let code = |e: ObjEntry| -> Result<(usize, colibri_rt_abi::BudgetHint), String> {
         let f = view
             .function(e.fn_id)
             .ok_or_else(|| format!("the object has no function {}", e.fn_id))?;
@@ -316,10 +308,10 @@ fn build_instance(
                 f.name
             ));
         }
-        Ok(Some((f.code as usize, e.budget)))
+        Ok((f.code as usize, e.budget))
     };
-    let (process, process_budget) = code(ROLE_PROCESS)?.ok_or("no process entry")?;
-    let reset = code(ROLE_RESET)?;
+    let (process, process_budget) = code(process_entry)?;
+    let reset = reset_entry.map(code).transpose()?;
     let mut table = RtTableBuilder::new();
     table.with_math().with_buffers();
     table
@@ -379,5 +371,70 @@ mod tests {
             describe_fault(None, &f),
             "the audio code faulted: bounds (index 9, length 4)"
         );
+    }
+
+    /// An object record whose entries are those of two processor classes (keys 7 and 9): the
+    /// first has only `process`, the second `process` and `reset`.
+    fn two_classes() -> Vec<u8> {
+        use colibri_rt_abi::BudgetHint;
+        use colibri_rt_abi::hash::{BuildOptions, OPTIONS_LEN};
+        use colibri_rt_abi::object::{BlobFn, BlobParts, build_blob, encode_shim_table};
+        let fns: Vec<BlobFn> = (1..=4)
+            .map(|fn_id| BlobFn {
+                fn_id,
+                name: format!("f{fn_id}"),
+                lines: vec![],
+                frame: 16,
+            })
+            .collect();
+        let entry = |key, role, fn_id| ObjEntry {
+            key,
+            role,
+            fn_id,
+            budget: BudgetHint::UNLIMITED,
+        };
+        let entries = [
+            entry(7, ROLE_PROCESS, 1),
+            entry(9, ROLE_PROCESS, 2),
+            entry(9, ROLE_RESET, 3),
+        ];
+        let options: [u8; OPTIONS_LEN] = BuildOptions {
+            budget: false,
+            vectorize: false,
+            inline: 0,
+            promote: false,
+            tsan: false,
+            rt_audit: false,
+            runtime_stack: 0,
+            policy: [0; 32],
+        }
+        .encode();
+        build_blob(&BlobParts {
+            layout_hash: 1,
+            layout: b"x",
+            program_hash: &[1; 32],
+            entries: &entries,
+            fns: &fns,
+            stack_bound: 0,
+            largest_frame: 16,
+            options: &options,
+            literals: &[],
+            plan: &[],
+            shims: &encode_shim_table(&[]).unwrap(),
+        })
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn the_entries_are_those_of_the_class_make_returned() {
+        let blob = two_classes();
+        let view = ObjectView::parse(&blob).unwrap();
+        let (p, r) = select_entries(&view, 9).unwrap();
+        assert_eq!((p.fn_id, r.map(|e| e.fn_id)), (2, Some(3)));
+        let (p, r) = select_entries(&view, 7).unwrap();
+        assert_eq!((p.fn_id, r.map(|e| e.fn_id)), (1, None));
+        let e = select_entries(&view, 8).unwrap_err();
+        assert!(e.contains("entry key 8"), "{e}");
     }
 }

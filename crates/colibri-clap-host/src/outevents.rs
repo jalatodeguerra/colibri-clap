@@ -9,8 +9,11 @@
 //! * a value event leaves that room alone; when the buffer has no more, it replaces the latest
 //!   value of the same parameter that no gesture event of that parameter follows (the host sees
 //!   the newest value, at the newest time), and otherwise it is dropped and counted;
-//! * a gesture event is stamped with the latest time of the events before it, so that sorting
-//!   the buffer by time (stably) keeps it between the events it was called between.
+//! * a gesture event is stamped with the latest time of the events before it, and a value event
+//!   with its frame or the time of the latest gesture event of the same parameter, whichever is
+//!   later, so that sorting the buffer by time (stably) keeps each of them between the events it
+//!   was called between: a value set after `begin_gesture(p)` is never sorted before the begin,
+//!   and one set after `end_gesture(p)` never before the end.
 
 use colibri_rt_abi::{OutEvent, OutEventBlock};
 
@@ -72,6 +75,15 @@ impl<'a> OutView<'a> {
             .unwrap_or(0)
     }
 
+    /// The time of the latest gesture event of `id` in the buffer (0 when there is none).
+    fn last_gesture_time(&self, id: i32) -> u32 {
+        self.items[..*self.len as usize]
+            .iter()
+            .rev()
+            .find(|e| e.id == id && e.kind != KIND_VALUE)
+            .map_or(0, |e| e.time)
+    }
+
     fn push(&mut self, e: OutEvent) {
         self.items[*self.len as usize] = e;
         *self.len += 1;
@@ -85,6 +97,8 @@ impl<'a> OutView<'a> {
     /// against the parameters.
     pub fn value(&mut self, id: usize, value: f64, time: u32) {
         let id32 = id as i32;
+        // A value that follows a gesture event of its parameter is stamped no earlier than it.
+        let time = time.max(self.last_gesture_time(id32));
         if self.free() > *self.open as usize {
             self.push(OutEvent {
                 kind: KIND_VALUE,
@@ -356,12 +370,42 @@ mod tests {
             v.end(0);
             v.sort();
         }
-        // sorted by time, stable: begin (40) keeps its place after the value at 40; the value at
-        // 10 comes first; the end is stamped with the latest time, 40, after the begin.
+        // The begin takes the latest time so far, 40; the value set after it at frame 10 is
+        // stamped 40 too (not earlier than the begin), and so is the end: in buffer order.
         let kinds: Vec<u8> = b.events().iter().map(|e| e.0).collect();
-        assert_eq!(kinds, vec![KIND_VALUE, KIND_VALUE, KIND_BEGIN, KIND_END]);
+        assert_eq!(kinds, vec![KIND_VALUE, KIND_BEGIN, KIND_VALUE, KIND_END]);
         let times: Vec<u32> = b.events().iter().map(|e| e.1).collect();
-        assert_eq!(times, vec![10, 40, 40, 40]);
+        assert_eq!(times, vec![40, 40, 40, 40]);
+    }
+
+    #[test]
+    fn a_value_after_a_begin_is_never_sorted_before_it() {
+        let mut b = Buf::new(8, 2);
+        {
+            let mut v = b.view();
+            v.value(1, 0.0, 30); // another parameter at 30: the begin takes 30
+            v.begin(0);
+            v.value(0, 0.5, 5); // set at frame 5, after the begin
+            v.value(1, 0.25, 2); // another parameter: keeps its own frame
+            v.end(0);
+            v.value(0, 0.75, 1); // after the end: not before it either
+            v.sort();
+        }
+        let ev = b.events();
+        let pos = |kind, id| ev.iter().position(|e| e.0 == kind && e.2 == id).unwrap();
+        let (begin, end) = (pos(KIND_BEGIN, 0), pos(KIND_END, 0));
+        let values: Vec<usize> = (0..ev.len())
+            .filter(|i| ev[*i].0 == KIND_VALUE && ev[*i].2 == 0)
+            .collect();
+        assert_eq!(values.len(), 2, "{ev:?}");
+        assert!(begin < values[0] && values[0] < end, "inside: {ev:?}");
+        assert!(end < values[1], "after the end: {ev:?}");
+        assert_eq!(ev[values[0]].1, 30, "{ev:?}");
+        // the other parameter's value keeps its frame (and sorts before the begin at 30)
+        let other = ev
+            .iter()
+            .find(|e| e.0 == KIND_VALUE && e.2 == 1 && e.3 == 0.25);
+        assert_eq!(other.unwrap().1, 2);
     }
 
     #[test]
