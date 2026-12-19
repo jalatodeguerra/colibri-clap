@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/colibri-clap-host"]
+members = ["crates/colibri-clap-host", "crates/colibri-clap", "packages/clap/native"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,7 +13,21 @@ repository = "https://github.com/jalatodeguerra/colibri-clap"
 # a plugin's compiled object is only ever activated by the runtime of the colibri that built it.
 # To move to a newer Colibri, change the rev here and in `colibri-rev.txt` together.
 [workspace.dependencies]
-colibri-rt-abi = { git = "https://github.com/jalatodeguerra/Colibri", rev = "389ed1d5b5238f1c502b968d16c778ca691f7dcc" }
+colibri-rt-abi = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e" }
+colibri-runtime = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e", default-features = false }
+colibri-pack = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e" }
+colibri-std = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e", default-features = false }
+
+# The binding crate of the `clap` package names `colibri-runtime = "0.1"` (what `colibri bindings`
+# expects of a binding), which is not on crates.io: this is the same patch the project runner and
+# `colibri bindings` write, so the crate and the host build one copy of the engine.
+[patch.crates-io]
+colibri-runtime = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e" }
+colibri-pack = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e" }
+colibri-std = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e" }
+colibri-syntax = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e" }
+colibri-check = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e" }
+colibri-bind = { git = "https://github.com/jalatodeguerra/Colibri", rev = "2921b3d9aeffbcc9c5aad04eb2f7f3c9b5e0993e" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

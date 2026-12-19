@@ -8,7 +8,20 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+clack-plugin = "0.2.0"
+clap-sys = "0.5.0"
+clack-extensions = { version = "0.2.0", features = ["clack-plugin", "audio-ports", "note-ports", "params", "state", "latency", "tail", "log"] }
 colibri-rt-abi = { workspace = true, features = ["rt"] }
+colibri-runtime = { workspace = true, features = ["activate"] }
+colibri-pack = { workspace = true }
+colibri-std = { workspace = true }
+colibri-clap-native = { path = "../../packages/clap/native" }
+
+[features]
+# Test builds only: a counting global allocator inside the plugin library, armed on the audio
+# thread around `process` and `reset`, and a private extension that reports its count
+# (`audit.rs`). `colibri-clap build --alloc-audit` turns it on in the generated project.
+alloc-audit = []
 
 [lints]
 workspace = true

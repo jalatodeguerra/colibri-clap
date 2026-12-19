@@ -1,0 +1,194 @@
+// A gain plugin written only in Colibri: one parameter in decibels, smoothed over 10 ms.
+import clap
+import math
+import str
+
+const GAIN = 0                       // parameter index
+const MIN_DB = -60.0
+const MAX_DB = 12.0
+
+// ---- main thread: description, parameters, text ----
+class GainPlugin {}
+
+impl clap.Plugin for GainPlugin {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor {
+            id: "dev.colibri.gain",
+            name: "Colibri Gain",
+            vendor: "colibri-clap",
+            description: "A gain written only in Colibri",
+            features: ["audio-effect", "stereo", "utility"],
+        }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] {
+        return [
+            clap.ParamInfo {
+                id: GAIN,
+                name: "Gain",
+                min: MIN_DB,
+                max: MAX_DB,
+                default: 0.0,
+                flags: clap.AUTOMATABLE,
+            },
+        ]
+    }
+
+    fn param_text(self, id: int, value: float) -> str => "{value:.1} dB"
+
+    fn text_to_param(self, id: int, text: str) -> float? {
+        // "-6", "-6.0" or "-6.0 dB"
+        let t = text.trim()
+        let body = match t.strip_suffix("dB") {
+            some(rest) => rest.trim()
+            none => t
+        }
+        return str.parse_float(body).ok()
+    }
+
+    // `save` and `load` are not written: `clap.Plugin` stores and restores the parameter values.
+}
+
+// ---- audio thread: everything reachable from `process` is @realtime ----
+class GainProc {
+    sr: float
+    params: ParamValues              // the host's parameter values, read with `params.get(id)`
+    g: float = 1.0                   // the smoothed linear gain, kept between blocks
+}
+
+fn new_gain(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor {
+    return GainProc { sr: cfg.sample_rate, params: link.params(), g: 1.0 }
+}
+
+impl clap.Processor for GainProc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int {
+        // The value at the start of the block, then the last change inside it.
+        let mut db = self.params.get(GAIN)
+        for e in 0..ev.count() {
+            if ev.kind(e) == clap.PARAM && ev.param_id(e) == GAIN {
+                db = ev.param_value(e)
+            }
+        }
+        let target = math.pow(10.0, db / 20.0)
+        let k = 1.0 - math.exp(-1.0 / (0.01 * self.sr))      // 10 ms smoothing
+        let channels = io.out_channels()
+        for c in 0..channels {
+            let inp = io.input(c)
+            let out = io.output(c)
+            let mut g = self.g
+            // (`io.frames()` in the range itself: the build reads it as the call's frame count)
+            for i in 0..io.frames() {
+                g += k * (target - g)
+                out[i] = f32(float(inp[i]) * g)
+            }
+            if c == channels - 1 {
+                self.g = g
+            }
+        }
+        return clap.CONTINUE
+    }
+}
+
+fn main() {
+    clap.export(GainPlugin {}, new_gain)
+}
+
+fn near(a: float, b: float, tol: float) -> bool {
+    let d = a - b
+    return d < tol && d > -tol
+}
+
+test "the gain follows the parameter and smooths towards it" {
+    let link = clap.test_link(1)
+    let params = link.params()
+    params.set(GAIN, -6.0206)                       // half
+    let proc = GainProc { sr: 1000.0, params: params, g: 0.5 }
+    let io = clap.test_io(8, 2, 2)
+    let ev = clap.test_events()
+    for c in 0..2 {
+        for i in 0..8 {
+            io.test_set_input(c, i, 1.0)
+        }
+    }
+    assert_eq(proc.process(io, ev), clap.CONTINUE)
+    // Already at the target: the output is the input times 0.5, to f32 precision.
+    for c in 0..2 {
+        for i in 0..8 {
+            assert(near(io.test_output(c, i), 0.5, 1.0e-4), "channel {c} frame {i}: {io.test_output(c, i)}")
+        }
+    }
+    assert(near(proc.g, 0.5, 1.0e-4), "g is {proc.g}")
+}
+
+test "the gain ramps from its old value to the new target" {
+    let link = clap.test_link(1)
+    let params = link.params()
+    params.set(GAIN, -20.0)                         // 0.1
+    let proc = GainProc { sr: 1000.0, params: params, g: 1.0 }
+    let io = clap.test_io(64, 1, 1)
+    let ev = clap.test_events()
+    for i in 0..64 {
+        io.test_set_input(0, i, 1.0)
+    }
+    proc.process(io, ev)
+    let first = io.test_output(0, 0)
+    let last = io.test_output(0, 63)
+    assert(first > 0.5 && first < 1.0, "the first frame is part of the way: {first}")
+    assert(last < first && last > 0.1, "the last frame is closer to the target: {last}")
+    // 10 ms at 1 kHz is 10 frames: after 64 frames it has all but arrived.
+    assert(near(last, 0.1, 0.01), "last {last}")
+}
+
+test "a parameter event in the block sets the target" {
+    let link = clap.test_link(1)
+    let params = link.params()
+    params.set(GAIN, 0.0)
+    let proc = GainProc { sr: 1000.0, params: params, g: 1.0 }
+    let io = clap.test_io(256, 1, 1)
+    let ev = clap.test_events()
+    ev.test_push(clap.PARAM, 100, GAIN, 0, -40.0)
+    for i in 0..256 {
+        io.test_set_input(0, i, 1.0)
+    }
+    proc.process(io, ev)
+    assert(io.test_output(0, 255) < 0.02, "it goes to -40 dB: {io.test_output(0, 255)}")
+}
+
+test "an event-only part leaves the audio alone and keeps the state" {
+    let link = clap.test_link(1)
+    let proc = GainProc { sr: 48000.0, params: link.params(), g: 0.25 }
+    let io = clap.test_io(0, 2, 2)
+    let ev = clap.test_events()
+    assert_eq(proc.process(io, ev), clap.CONTINUE)
+    assert_eq(proc.g, 0.25)
+}
+
+test "the text of a parameter" {
+    let p = GainPlugin {}
+    assert_eq(p.param_text(GAIN, -6.04), "-6.0 dB")
+    assert_eq(p.text_to_param(GAIN, "-6"), some(-6.0))
+    assert_eq(p.text_to_param(GAIN, " 3.5 dB"), some(3.5))
+    assert_eq(p.text_to_param(GAIN, "loud"), none)
+}
+
+test "the default state saves and restores the parameter value" {
+    let p = GainPlugin {}
+    let link = clap.test_link(1)
+    link.params().set(GAIN, -12.5)
+    let data = p.save(clap.reader_of(link))
+    let other = clap.test_link(1)
+    assert(p.load(data, clap.writer_of(other)).is_ok(), "loads")
+    assert_eq(other.params().get(GAIN), -12.5)
+    // a state of the wrong shape is refused and changes nothing
+    let bad = clap.test_link(2)
+    assert(p.load(data, clap.writer_of(bad)).is_err(), "two parameters, one saved")
+}
+
+test "the description" {
+    let p = GainPlugin {}
+    assert_eq(p.descriptor().id, "dev.colibri.gain")
+    let params = p.params()
+    assert_eq(params.len(), 1)
+    assert_eq(params[0].id, 0)
+}

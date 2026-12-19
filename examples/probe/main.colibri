@@ -1,0 +1,98 @@
+// A plugin that exists to test the host layer: two processor classes (the host must pick the one
+// `make` returns) and a `reset` that the first block depends on (it must have run before it).
+//
+// The real processor outputs `(2 * input + blocks) * armed`, with `armed` 0 until `reset` sets it
+// to 1 and `blocks` the number of blocks since the reset; the decoy outputs 100 * input.
+import clap
+
+class ProbePlugin {}
+
+impl clap.Plugin for ProbePlugin {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor {
+            id: "dev.colibri.probe",
+            name: "Colibri Probe",
+            vendor: "colibri-clap",
+            description: "Tests the host layer: processor selection and reset",
+            features: ["audio-effect", "stereo", "utility"],
+        }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] {
+        return [
+            clap.ParamInfo { id: 0, name: "Unused", min: 0.0, max: 1.0, default: 0.0, flags: clap.AUTOMATABLE },
+        ]
+    }
+}
+
+// The decoy comes first, and `make` does not return it.
+class DecoyProc {}
+
+impl clap.Processor for DecoyProc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int {
+        for c in 0..io.out_channels() {
+            let inp = io.input(c)
+            let out = io.output(c)
+            for i in 0..io.frames() {
+                out[i] = f32(float(inp[i]) * 100.0)
+            }
+        }
+        return clap.CONTINUE
+    }
+}
+
+class ProbeProc {
+    armed: float = 0.0
+    blocks: float = 0.0
+}
+
+fn new_probe(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor {
+    return ProbeProc { armed: 0.0, blocks: 0.0 }
+}
+
+impl clap.Processor for ProbeProc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int {
+        self.blocks += 1.0
+        for c in 0..io.out_channels() {
+            let inp = io.input(c)
+            let out = io.output(c)
+            for i in 0..io.frames() {
+                out[i] = f32((2.0 * float(inp[i]) + self.blocks) * self.armed)
+            }
+        }
+        return clap.CONTINUE
+    }
+
+    @realtime
+    fn reset(self) {
+        self.armed = 1.0
+        self.blocks = 0.0
+    }
+}
+
+fn main() {
+    clap.export(ProbePlugin {}, new_probe)
+}
+
+test "reset arms the processor and restarts the count" {
+    let proc = ProbeProc { armed: 0.0, blocks: 7.0 }
+    let io = clap.test_io(4, 1, 1)
+    io.test_attach(clap.test_link(1))
+    io.test_set_input(0, 1, 0.25)
+    proc.process(io, clap.test_events())
+    assert_eq(io.test_output(0, 1), 0.0)             // not reset yet: silent
+    proc.reset()
+    proc.process(io, clap.test_events())
+    assert_eq(io.test_output(0, 1), 1.5)             // (2 * 0.25 + 1) * 1
+}
+
+test "the decoy is not the processor" {
+    let proc = DecoyProc {}
+    let io = clap.test_io(2, 1, 1)
+    io.test_attach(clap.test_link(1))
+    io.test_set_input(0, 0, 0.5)
+    proc.process(io, clap.test_events())
+    assert_eq(io.test_output(0, 0), 50.0)
+}

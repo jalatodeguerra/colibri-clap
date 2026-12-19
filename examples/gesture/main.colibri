@@ -1,0 +1,93 @@
+// A plugin that answers its own parameter changes through the parameter output: when the host
+// changes "Source", the plugin sets "Mirror" to twice the value inside a gesture. It exists to
+// test `set_param_at`, `begin_gesture` and `end_gesture` (and a fault) through compiled code.
+import clap
+
+const SOURCE = 0
+const MIRROR = 1
+const FAULT_VALUE = 0.987            // a change of Source to this value makes the code fault
+
+class GesturePlugin {}
+
+impl clap.Plugin for GesturePlugin {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor {
+            id: "dev.colibri.gesture",
+            name: "Colibri Gesture",
+            vendor: "colibri-clap",
+            description: "Mirrors a parameter through the parameter output",
+            features: ["audio-effect", "stereo", "utility"],
+        }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] {
+        return [
+            clap.ParamInfo { id: SOURCE, name: "Source", min: 0.0, max: 1.0, default: 0.0, flags: clap.AUTOMATABLE },
+            clap.ParamInfo { id: MIRROR, name: "Mirror", min: 0.0, max: 2.0, default: 0.0, flags: clap.AUTOMATABLE },
+        ]
+    }
+}
+
+class GestureProc {}
+
+fn new_gesture(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor {
+    return GestureProc {}
+}
+
+impl clap.Processor for GestureProc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int {
+        for e in 0..ev.count() {
+            if ev.kind(e) == clap.PARAM && ev.param_id(e) == SOURCE {
+                let v = ev.param_value(e)
+                io.begin_gesture(MIRROR)
+                if v == FAULT_VALUE {
+                    io.set_param(7, 0.0)             // there is no parameter 7: a fault, gesture open
+                }
+                io.set_param_at(MIRROR, 2.0 * v, ev.time(e))
+                io.end_gesture(MIRROR)
+            }
+        }
+        for c in 0..io.out_channels() {
+            let inp = io.input(c)
+            let out = io.output(c)
+            for i in 0..io.frames() {
+                out[i] = inp[i]
+            }
+        }
+        return clap.CONTINUE
+    }
+}
+
+fn main() {
+    clap.export(GesturePlugin {}, new_gesture)
+}
+
+test "a change of Source is mirrored inside a gesture" {
+    let link = clap.test_link(2)
+    let proc = GestureProc {}
+    let io = clap.test_io(16, 2, 2)
+    io.test_attach(link)
+    let ev = clap.test_events()
+    ev.test_push(clap.PARAM, 5, SOURCE, 0, 0.25)
+    assert_eq(proc.process(io, ev), clap.CONTINUE)
+    assert_eq(io.test_out_count(), 3)
+    assert_eq(io.test_out_kind(0), 2)
+    assert_eq(io.test_out_kind(1), 1)
+    assert_eq(io.test_out_id(1), MIRROR)
+    assert_eq(io.test_out_value(1), 0.5)
+    assert_eq(io.test_out_frame(1), 5)
+    assert_eq(io.test_out_kind(2), 3)
+    assert_eq(link.params().get(MIRROR), 0.5)
+}
+
+test "audio passes through" {
+    let link = clap.test_link(2)
+    let proc = GestureProc {}
+    let io = clap.test_io(4, 2, 2)
+    io.test_attach(link)
+    io.test_set_input(1, 2, 0.75)
+    proc.process(io, clap.test_events())
+    assert_eq(io.test_output(1, 2), 0.75)
+    assert_eq(io.test_out_count(), 0)
+}
