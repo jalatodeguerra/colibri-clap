@@ -175,9 +175,11 @@ fn a_main_thread_that_publishes_and_sends_while_the_audio_runs_never_breaks_the_
         assert!(blk[0] + 1e-5 >= last, "the tables only get newer");
         last = blk[0];
         let rr = r.out_right[b * BLOCK];
-        assert!(r.out_right[b * BLOCK..(b + 1) * BLOCK]
-            .iter()
-            .all(|x| *x == rr));
+        assert!(
+            r.out_right[b * BLOCK..(b + 1) * BLOCK]
+                .iter()
+                .all(|x| *x == rr)
+        );
         assert!(rr + 1e-6 >= last_r, "the ticks only get newer");
         last_r = rr;
     }

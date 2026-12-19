@@ -7,7 +7,9 @@
 
 mod common;
 
-use clack_extensions::note_ports::{NoteDialect, NoteDialects, NotePortInfoBuffer, PluginNotePorts};
+use clack_extensions::note_ports::{
+    NoteDialect, NoteDialects, NotePortInfoBuffer, PluginNotePorts,
+};
 use clack_extensions::params::PluginParams;
 use common::{BLOCK, In, instance, load, run_in};
 
@@ -35,7 +37,10 @@ fn the_synth_declares_a_note_input_port_for_both_dialects() {
     assert_eq!(ports.count(&h, false), 0);
     let mut buf = NotePortInfoBuffer::new();
     let info = ports.get(&h, 0, true, &mut buf).expect("the port");
-    assert_eq!(info.supported_dialects, NoteDialects::CLAP | NoteDialects::MIDI);
+    assert_eq!(
+        info.supported_dialects,
+        NoteDialects::CLAP | NoteDialects::MIDI
+    );
     assert_eq!(info.preferred_dialect, Some(NoteDialect::Clap));
     let params = h.get_extension::<PluginParams>().expect("params");
     assert_eq!(params.count(&h), 3);
@@ -56,7 +61,11 @@ fn a_note_sounds_while_held_and_dies_away_after_the_release() {
     let block = |b: usize| &r.out[b * BLOCK..(b + 1) * BLOCK];
     assert_eq!(peak(block(0)), 0.0, "silence before the note");
     assert_eq!(peak(block(1)), 0.0);
-    assert!(peak(block(10)) > 0.1, "the note sounds: {}", peak(block(10)));
+    assert!(
+        peak(block(10)) > 0.1,
+        "the note sounds: {}",
+        peak(block(10))
+    );
     assert!(peak(block(19)) > 0.1, "and holds");
     // 0.1 s = 4800 frames of release: past ten blocks it has gone
     for b in 32..60 {
@@ -136,7 +145,11 @@ fn the_wave_parameter_switches_from_sine_to_saw_at_its_frame() {
     });
     // a low note (110 Hz at 48 kHz: 436 frames a period): the sine is smooth, the saw jumps once
     // a period by a full swing
-    let jump = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    let jump = |x: &[f32]| {
+        x.windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max)
+    };
     let before = &r.out[BLOCK..2 * BLOCK + 99];
     let after = &r.out[2 * BLOCK + 101..];
     assert!(jump(before) < 0.05, "sine steps: {}", jump(before));
@@ -156,7 +169,11 @@ fn midi_notes_and_velocity_zero_note_ons_play_and_release() {
     let block = |b: usize| &r.out[b * BLOCK..(b + 1) * BLOCK];
     assert!(r.out[..10].iter().all(|x| *x == 0.0));
     assert!(peak(block(5)) > 0.05, "the MIDI note sounds");
-    assert_eq!(peak(block(39)), 0.0, "and the velocity-0 note on released it");
+    assert_eq!(
+        peak(block(39)),
+        0.0,
+        "and the velocity-0 note on released it"
+    );
     // note off through the other message
     let r = run_in(&mut inst, 40, &|b| match b {
         0 => vec![In::Param(0, DECAY, 0.05), In::Midi(0, [0x93, 64, 100])],
@@ -176,7 +193,9 @@ fn more_notes_than_voices_steal_and_nothing_hangs() {
         1 => (0..20u32)
             .map(|i| In::NoteOn(i * 3, 40 + i as u16, 0.8))
             .collect(),
-        10 => (0..20u32).map(|i| In::NoteOff(i, 40 + i as u16, 0.0)).collect(),
+        10 => (0..20u32)
+            .map(|i| In::NoteOff(i, 40 + i as u16, 0.0))
+            .collect(),
         _ => vec![],
     });
     assert!(peak(&r.out[5 * BLOCK..6 * BLOCK]) > 0.05);

@@ -1017,7 +1017,11 @@ mod tests {
     #[test]
     fn events_at_frame_zero_and_near_the_ends_are_not_cuts() {
         let mut r = rig_split(Script::default(), 1, 32);
-        let mut h = lists(vec![param(0, 0, 0.5), param(10, 0, 0.6), param(250, 0, 0.9)]);
+        let mut h = lists(vec![
+            param(0, 0, 0.5),
+            param(10, 0, 0.6),
+            param(250, 0, 0.9),
+        ]);
         run(&mut r, 256, &mut h);
         let calls = r.script.calls.borrow().clone();
         assert_eq!(calls, vec![(256, 3, 0, 0.5)]);
@@ -1055,7 +1059,11 @@ mod tests {
         // 40 and 50 are 8 and 10 frames after 32 ... the cut falls at 40 (the first event 32
         // frames in), the event at 50 is inside the second part
         let mut r = rig_split(Script::default(), 1, 32);
-        let mut h = lists(vec![param(40, 0, 0.1), param(50, 0, 0.2), param(120, 0, 0.3)]);
+        let mut h = lists(vec![
+            param(40, 0, 0.1),
+            param(50, 0, 0.2),
+            param(120, 0, 0.3),
+        ]);
         run(&mut r, 256, &mut h);
         let calls = r.script.calls.borrow().clone();
         assert_eq!(

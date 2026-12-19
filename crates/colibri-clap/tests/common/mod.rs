@@ -7,8 +7,8 @@ use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use clack_host::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
+use clack_host::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
 use clack_host::extensions::prelude::*;
 use clack_host::prelude::*;
 
@@ -424,7 +424,7 @@ fn run_core(
             }
             proc.stop_processing()
         });
-        if let Some(main) = main.as_deref_mut() {
+        if let Some(main) = main.as_mut() {
             main(inst, &gate);
         }
         // whatever the main thread did, the audio thread may finish

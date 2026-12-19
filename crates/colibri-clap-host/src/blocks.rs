@@ -261,15 +261,14 @@ mod tests {
 
     // ---- the cuts at parameter events ----
 
+    /// A part of a test run: start, frames and the events `(frame relative to the start, is a
+    /// parameter event)`.
+    type CutPart = (u32, u32, Vec<(u32, bool)>);
+
     /// Runs a block the way the layer does with the option on: the capacity split, then the
     /// cut. `events` are `(frame, is_param)`. Returns the parts as `(start, frames, events)`,
     /// events as `(frame relative to the start, is_param)`.
-    fn run_cut(
-        events: &[(u32, bool)],
-        cap: usize,
-        frames: u32,
-        min: u32,
-    ) -> Vec<(u32, u32, Vec<(u32, bool)>)> {
+    fn run_cut(events: &[(u32, bool)], cap: usize, frames: u32, min: u32) -> Vec<CutPart> {
         let times: Vec<u32> = events.iter().map(|e| e.0).collect();
         let flags: Vec<bool> = events.iter().map(|e| e.1).collect();
         let mut parts = Vec::new();
@@ -277,14 +276,7 @@ mod tests {
         for _ in 0..10_000 {
             let hi = times.len().min(next + cap + 1);
             let part = plan_part(&times[next..hi], cap, start, frames);
-            let part = cut_at_params(
-                part,
-                &times[next..hi],
-                &flags[next..hi],
-                start,
-                frames,
-                min,
-            );
+            let part = cut_at_params(part, &times[next..hi], &flags[next..hi], start, frames, min);
             assert!(part.take <= cap);
             assert!(part.end >= start && part.end <= frames.max(start));
             assert!(

@@ -31,10 +31,10 @@ use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::tail::{PluginTail, PluginTailImpl, TailLength};
 use clack_extensions::timer::{HostTimer, PluginTimer, PluginTimerImpl, TimerId};
 use clack_plugin::events::Pckn;
+use clack_plugin::events::event_types::NoteExpressionType;
 use clack_plugin::events::event_types::{
     ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
 };
-use clack_plugin::events::event_types::NoteExpressionType;
 use clack_plugin::events::spaces::CoreEventSpace;
 use clack_plugin::host::HostInfo;
 use clack_plugin::plugin::PluginInstance;
@@ -931,12 +931,22 @@ mod tests {
     #[test]
     fn clap_note_events_become_notes() {
         use clack_plugin::events::event_types::{NoteChokeEvent, NoteOffEvent, NoteOnEvent};
-        let on = norm(&NoteOnEvent::new(5, Pckn::new(0u16, 2u16, 60u16, 7u32), 0.5)).unwrap();
+        let on = norm(&NoteOnEvent::new(
+            5,
+            Pckn::new(0u16, 2u16, 60u16, 7u32),
+            0.5,
+        ))
+        .unwrap();
         assert_eq!(
             (on.kind, on.time, on.id, on.chan, on.value),
             (NOTE_ON, 5, 60, 2, 0.5)
         );
-        let off = norm(&NoteOffEvent::new(6, Pckn::new(0u16, 2u16, 60u16, 7u32), 0.25)).unwrap();
+        let off = norm(&NoteOffEvent::new(
+            6,
+            Pckn::new(0u16, 2u16, 60u16, 7u32),
+            0.25,
+        ))
+        .unwrap();
         assert_eq!((off.kind, off.id, off.value), (NOTE_OFF, 60, 0.25));
         let choke = norm(&NoteChokeEvent::new(7, Pckn::new(0u16, 2u16, 60u16, 7u32))).unwrap();
         assert_eq!((choke.kind, choke.id, choke.value), (NOTE_OFF, 60, 0.0));
