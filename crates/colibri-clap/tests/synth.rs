@@ -105,6 +105,70 @@ fn a_note_off_or_choke_for_every_note_releases_every_voice() {
     }
 }
 
+/// Two held notes (ids 1 and 2); an off or a choke by one id alone must release that note only.
+/// The reference plays the other note alone, so once the released one has died away the outputs
+/// are equal sample for sample.
+#[test]
+fn a_note_off_or_choke_with_only_a_note_id_releases_exactly_that_note() {
+    let Some(path) = synth_clap() else { return };
+    let (entry, id) = load(&path, ID);
+    for (choke, ended) in [(false, 1u32), (true, 1), (false, 2), (true, 2)] {
+        let kept = if ended == 1 { 2 } else { 1 };
+        let key_of = |n: u32| if n == 1 { 60 } else { 67 };
+        let mut inst = instance(&entry, &id);
+        let two = run_in(&mut inst, 50, &|b| match b {
+            0 => vec![In::Param(0, DECAY, 0.1)],
+            2 => vec![In::NoteOnId(0, 60, 1, 1.0), In::NoteOnId(0, 67, 2, 1.0)],
+            20 if choke => vec![In::NoteChokeId(0, ended)],
+            20 => vec![In::NoteOffId(0, ended)],
+            _ => vec![],
+        });
+        let mut inst = instance(&entry, &id);
+        let alone = run_in(&mut inst, 50, &|b| match b {
+            0 => vec![In::Param(0, DECAY, 0.1)],
+            2 => vec![In::NoteOnId(0, key_of(kept) as u16, kept, 1.0)],
+            _ => vec![],
+        });
+        let at = |r: &common::Run, b: usize| r.out[b * BLOCK..(b + 1) * BLOCK].to_vec();
+        let why = format!("(choke: {choke}, ended note {ended})");
+        assert!(
+            peak(&at(&two, 19)) > peak(&at(&alone, 19)),
+            "two notes sound {why}"
+        );
+        // 0.1 s of release is over by block 32: what is left is the held note, and it holds
+        for b in 32..50 {
+            assert!(peak(&at(&alone, b)) > 0.1, "the reference holds {why}");
+            let (x, y) = (at(&two, b), at(&alone, b));
+            assert!(
+                x.iter().zip(&y).all(|(p, q)| (p - q).abs() < 1e-5),
+                "block {b}: not only the other note is left {why}"
+            );
+        }
+    }
+}
+
+/// An off by a note id nobody started, or one already ended, releases nothing (it is no
+/// "all notes").
+#[test]
+fn a_note_off_by_an_unknown_or_spent_note_id_is_dropped() {
+    let Some(path) = synth_clap() else { return };
+    let (entry, id) = load(&path, ID);
+    let mut inst = instance(&entry, &id);
+    let r = run_in(&mut inst, 50, &|b| match b {
+        0 => vec![In::Param(0, DECAY, 0.1)],
+        2 => vec![In::NoteOnId(0, 60, 1, 1.0), In::NoteOnId(0, 67, 2, 1.0)],
+        10 => vec![In::NoteOffId(0, 99)],
+        20 => vec![In::NoteOffId(0, 1)],
+        25 => vec![In::NoteOffId(0, 1)],
+        _ => vec![],
+    });
+    let block = |b: usize| &r.out[b * BLOCK..(b + 1) * BLOCK];
+    assert!(peak(block(19)) > 0.1, "an unknown id released nothing");
+    for b in 32..50 {
+        assert!(peak(block(b)) > 0.1, "block {b}: note 2 still holds");
+    }
+}
+
 #[test]
 fn a_note_on_at_a_frame_is_silent_before_it_and_sounds_from_it() {
     let Some(path) = synth_clap() else { return };

@@ -123,7 +123,9 @@ impl Instance {
         while self.window.len() < EVENT_CAP + 1 && *cursor < host.event_count() {
             let i = *cursor;
             *cursor += 1;
-            let Some(mut e) = host.event(i) else {
+            // Each event of the host's list goes through here once, in order: an id-only note
+            // off becomes one for its key and channel (or is dropped if the id is unknown).
+            let Some(mut e) = host.event(i).and_then(|e| self.note_ids.resolve(e)) else {
                 continue;
             };
             // The host sorts its events and keeps them below `frames`; if it does not, the
@@ -280,6 +282,8 @@ impl Instance {
         if self.faulted {
             return Ok(());
         }
+        // the compiled reset ends the notes: no id is left to end
+        self.note_ids.clear();
         self.io.frames = 0;
         self.io.events.count = 0;
         self.io.out_events.len = 0;
@@ -575,6 +579,7 @@ mod tests {
             id: 60,
             chan: 0,
             value: 1.0,
+            note_id: -1,
         }
     }
 
@@ -585,6 +590,7 @@ mod tests {
             id,
             chan: 0,
             value,
+            note_id: -1,
         }
     }
 

@@ -31,6 +31,7 @@ pub fn key_pressure(time: u32, key: i16, channel: i16, value: f64) -> Option<Nor
         id: i32::from(key),
         chan: i32::from(channel.max(0)),
         value: value.clamp(0.0, 1.0),
+        note_id: -1,
     })
 }
 
@@ -42,6 +43,9 @@ pub struct Norm {
     pub id: i32,
     pub chan: i32,
     pub value: f64,
+    /// The CLAP note id of a note event, `-1` for none (a wildcard, MIDI, or any other kind). It
+    /// is not part of the block's `EventBlock`: the host layer resolves it (see [`NoteIds`]).
+    pub note_id: i32,
 }
 
 impl Norm {
@@ -51,6 +55,7 @@ impl Norm {
         id: 0,
         chan: 0,
         value: 0.0,
+        note_id: -1,
     };
 }
 
@@ -59,9 +64,17 @@ impl Norm {
 /// A `NOTE_ON` is for one key: a wildcard key is no note and is dropped, and a wildcard channel
 /// is channel 0. A `NOTE_OFF` (which a note choke also becomes) may be for every note: its key
 /// stays `-1` for "all the keys" and its channel stays `-1` for "all the channels", so that a
-/// host's "all notes off" (or a note ended by its id alone) is not lost and does not leave a
-/// voice sounding.
-pub fn note(kind: u8, time: u32, key: i16, channel: i16, velocity: f64) -> Option<Norm> {
+/// host's "all notes off" is not lost and does not leave a voice sounding. A note off that has a
+/// `note_id` and no key is a note ended by its id alone: [`NoteIds`] turns it into one for the
+/// key and channel of its note on, before it reaches compiled code.
+pub fn note(
+    kind: u8,
+    time: u32,
+    key: i16,
+    channel: i16,
+    note_id: i32,
+    velocity: f64,
+) -> Option<Norm> {
     if key < 0 && kind != NOTE_OFF {
         return None;
     }
@@ -76,6 +89,7 @@ pub fn note(kind: u8, time: u32, key: i16, channel: i16, velocity: f64) -> Optio
             i32::from(channel.max(0))
         },
         value: velocity.clamp(0.0, 1.0),
+        note_id: note_id.max(-1),
     })
 }
 
@@ -104,7 +118,140 @@ pub fn midi(time: u32, data: [u8; 3]) -> Option<Norm> {
         id,
         chan,
         value,
+        note_id: -1,
     })
+}
+
+/// How many note ids [`NoteIds`] remembers at once.
+pub const NOTE_ID_CAP: usize = 256;
+
+#[derive(Clone, Copy)]
+struct IdSlot {
+    /// The CLAP note id; `-1` is a free slot.
+    id: i32,
+    key: i32,
+    chan: i32,
+    /// When the note on arrived (a count): the smallest is the oldest.
+    seq: u64,
+}
+
+const FREE: IdSlot = IdSlot {
+    id: -1,
+    key: 0,
+    chan: 0,
+    seq: 0,
+};
+
+/// The note ids of the notes that sound: note id -> (key, channel), filled from the note ons.
+///
+/// The `EventBlock` has no note-id column, and a CLAP host may end a note by its id alone (key and
+/// channel `-1`). A note off or choke like that is rewritten here to the key and channel of its
+/// note on, and dropped if the id is unknown (a note this plugin never heard begin, or one
+/// already ended): it must not become "every note". Only a true wildcard (id and key `-1`) stays
+/// "all notes". An entry goes when its note ends (by its id, or by a key, or a wildcard, that
+/// covers it).
+///
+/// The table has a fixed capacity ([`NOTE_ID_CAP`]), allocated once with the instance at
+/// activate; the audio thread never allocates. **When it is full, a new note on overwrites the
+/// oldest entry** (the longest-held note): a later id-only off for *that* note is then dropped
+/// and its voice is released only by an off with a key, an "all notes" off or the plugin's own
+/// envelope. This needs more than [`NOTE_ID_CAP`] notes with ids held at once.
+pub struct NoteIds {
+    slots: Box<[IdSlot]>,
+    clock: u64,
+}
+
+impl Default for NoteIds {
+    fn default() -> Self {
+        NoteIds::new()
+    }
+}
+
+impl NoteIds {
+    pub fn new() -> NoteIds {
+        NoteIds {
+            slots: vec![FREE; NOTE_ID_CAP].into_boxed_slice(),
+            clock: 0,
+        }
+    }
+
+    /// Forgets every note (a host reset: the voices are gone).
+    pub fn clear(&mut self) {
+        self.slots.fill(FREE);
+    }
+
+    /// How many ids are remembered.
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|s| s.id >= 0).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Notes one event: remembers a note on's id, and turns an id-only note off into one for its
+    /// key and channel. `None` drops the event (an id-only note off of an unknown id). Events of
+    /// every other kind, and notes with no id, pass unchanged. Allocation-free.
+    pub fn resolve(&mut self, mut e: Norm) -> Option<Norm> {
+        match e.kind {
+            NOTE_ON => {
+                if e.note_id >= 0 {
+                    self.insert(e.note_id, e.id, e.chan);
+                }
+                Some(e)
+            }
+            NOTE_OFF if e.note_id >= 0 => {
+                let found = self.take(e.note_id);
+                if e.id < 0 {
+                    // by its id alone
+                    let (key, chan) = found?;
+                    e.id = key;
+                    e.chan = chan;
+                }
+                Some(e)
+            }
+            NOTE_OFF => {
+                // no id: it ends the notes it names, by key and channel (`-1` is every one)
+                for s in self.slots.iter_mut() {
+                    if s.id >= 0 && (e.id < 0 || s.key == e.id) && (e.chan < 0 || s.chan == e.chan)
+                    {
+                        *s = FREE;
+                    }
+                }
+                Some(e)
+            }
+            _ => Some(e),
+        }
+    }
+
+    fn insert(&mut self, id: i32, key: i32, chan: i32) {
+        self.clock += 1;
+        let seq = self.clock;
+        // the same id again is the same note: update it. Else a free slot. Else the oldest.
+        let mut pick = 0;
+        let mut rank = (2u8, u64::MAX);
+        for (i, s) in self.slots.iter().enumerate() {
+            let r = if s.id == id {
+                (0, 0)
+            } else if s.id < 0 {
+                (1, 0)
+            } else {
+                (2, s.seq)
+            };
+            if r < rank {
+                rank = r;
+                pick = i;
+            }
+        }
+        self.slots[pick] = IdSlot { id, key, chan, seq };
+    }
+
+    fn take(&mut self, id: i32) -> Option<(i32, i32)> {
+        let s = self.slots.iter_mut().find(|s| s.id == id)?;
+        let out = (s.key, s.chan);
+        *s = FREE;
+        Some(out)
+    }
 }
 
 /// The arrays of the block's `EventBlock`, with room for `cap` events.
@@ -149,36 +296,117 @@ mod tests {
 
     #[test]
     fn notes_keep_key_channel_and_velocity() {
-        let n = note(NOTE_ON, 7, 60, 3, 0.5).unwrap();
+        let n = note(NOTE_ON, 7, 60, 3, -1, 0.5).unwrap();
         assert_eq!(
             (n.kind, n.time, n.id, n.chan, n.value),
             (NOTE_ON, 7, 60, 3, 0.5)
         );
         assert_eq!(
-            note(NOTE_ON, 0, -1, 0, 1.0),
+            note(NOTE_ON, 0, -1, 0, -1, 1.0),
             None,
             "a wildcard key is no note"
         );
         assert_eq!(
-            note(NOTE_ON, 0, 5, -1, 2.0).unwrap().chan,
+            note(NOTE_ON, 0, 5, -1, -1, 2.0).unwrap().chan,
             0,
             "a note on for any channel is channel 0"
         );
         // a note off keeps its wildcards: all the keys, all the channels
-        let all = note(NOTE_OFF, 3, -1, -1, 0.0).unwrap();
+        let all = note(NOTE_OFF, 3, -1, -1, -1, 0.0).unwrap();
         assert_eq!(
             (all.kind, all.time, all.id, all.chan),
             (NOTE_OFF, 3, -1, -1)
         );
-        let one_channel = note(NOTE_OFF, 0, -1, 2, 0.0).unwrap();
+        let one_channel = note(NOTE_OFF, 0, -1, 2, -1, 0.0).unwrap();
         assert_eq!((one_channel.id, one_channel.chan), (-1, 2));
-        let one_key = note(NOTE_OFF, 0, 60, -1, 0.5).unwrap();
+        let one_key = note(NOTE_OFF, 0, 60, -1, -1, 0.5).unwrap();
         assert_eq!((one_key.id, one_key.chan), (60, -1));
         assert_eq!(
-            note(NOTE_OFF, 0, 5, 0, 2.0).unwrap().value,
+            note(NOTE_OFF, 0, 5, 0, -1, 2.0).unwrap().value,
             1.0,
             "velocity is clamped"
         );
+    }
+
+    fn on(id: i32, key: i16, chan: i16) -> Norm {
+        note(NOTE_ON, 0, key, chan, id, 1.0).unwrap()
+    }
+
+    fn off(id: i32, key: i16, chan: i16) -> Norm {
+        note(NOTE_OFF, 0, key, chan, id, 0.0).unwrap()
+    }
+
+    #[test]
+    fn an_id_only_off_becomes_the_key_and_channel_of_its_note_on() {
+        let mut t = NoteIds::new();
+        t.resolve(on(10, 60, 1));
+        t.resolve(on(11, 64, 2));
+        let r = t.resolve(off(11, -1, -1)).expect("known");
+        assert_eq!((r.kind, r.id, r.chan, r.note_id), (NOTE_OFF, 64, 2, 11));
+        assert_eq!(t.len(), 1, "its entry went");
+        assert_eq!(t.resolve(off(11, -1, -1)), None, "ended already: dropped");
+        assert_eq!(t.resolve(off(99, -1, -1)), None, "unknown: dropped");
+        let r = t.resolve(off(10, -1, 5)).expect("known");
+        assert_eq!((r.id, r.chan), (60, 1), "the note on's channel is the one");
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn a_true_wildcard_and_notes_with_a_key_pass_unchanged() {
+        let mut t = NoteIds::new();
+        t.resolve(on(1, 60, 0));
+        t.resolve(on(2, 61, 0));
+        let all = t.resolve(off(-1, -1, -1)).expect("all notes");
+        assert_eq!((all.id, all.chan), (-1, -1));
+        assert!(t.is_empty(), "every note ended");
+        t.resolve(on(3, 62, 0));
+        let k = t.resolve(off(3, 62, 0)).unwrap();
+        assert_eq!(
+            (k.id, k.chan),
+            (62, 0),
+            "an off with a key is not rewritten"
+        );
+        assert!(t.is_empty(), "but its id is forgotten");
+        let m = midi(0, [0x90, 5, 0]).unwrap();
+        assert_eq!(t.resolve(m), Some(m), "MIDI has no ids");
+    }
+
+    #[test]
+    fn an_off_by_key_forgets_the_ids_it_covers() {
+        let mut t = NoteIds::new();
+        t.resolve(on(1, 60, 0));
+        t.resolve(on(2, 60, 1));
+        t.resolve(on(3, 61, 0));
+        t.resolve(off(-1, 60, 0));
+        assert_eq!(t.len(), 2, "key 60 on channel 0 went");
+        t.resolve(off(-1, -1, 1));
+        assert_eq!(t.len(), 1, "channel 1 went");
+        assert_eq!(t.resolve(off(1, -1, -1)), None);
+    }
+
+    #[test]
+    fn a_full_table_overwrites_the_oldest_and_a_repeated_id_updates_in_place() {
+        let mut t = NoteIds::new();
+        for id in 0..NOTE_ID_CAP as i32 {
+            t.resolve(on(id, 40, 0));
+        }
+        assert_eq!(t.len(), NOTE_ID_CAP);
+        t.resolve(on(1000, 41, 0));
+        assert_eq!(t.len(), NOTE_ID_CAP);
+        assert_eq!(
+            t.resolve(off(0, -1, -1)),
+            None,
+            "the oldest was overwritten"
+        );
+        let r = t.resolve(off(1000, -1, -1)).expect("the new one is there");
+        assert_eq!(r.id, 41);
+        assert_eq!(t.resolve(off(1, -1, -1)).expect("still there").id, 40);
+        // the same id again: one entry, the newer key
+        let mut t = NoteIds::new();
+        t.resolve(on(5, 60, 0));
+        t.resolve(on(5, 62, 0));
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.resolve(off(5, -1, -1)).unwrap().id, 62);
     }
 
     #[test]
@@ -225,6 +453,7 @@ mod tests {
             id: 60,
             chan: 0,
             value: 1.0,
+            note_id: -1,
         };
         a.fill(&[e(10), e(12)], 10);
         assert_eq!(&a.time[..2], &[0, 2]);

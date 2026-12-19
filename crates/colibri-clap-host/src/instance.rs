@@ -14,7 +14,7 @@ use colibri_rt_abi::{
 };
 use colibri_runtime::ParamValues;
 
-use crate::events::{EventArrays, Norm};
+use crate::events::{EventArrays, Norm, NoteIds};
 use crate::outevents::OutView;
 
 /// Events one call takes (the capacity of the event arrays; a host block with more is run in
@@ -77,6 +77,9 @@ pub struct Instance {
     pub(crate) out_flags: Vec<u8>,
     /// The events of the host block not yet delivered: `EVENT_CAP + 1` of them at most.
     pub(crate) window: Vec<Norm>,
+    /// Note id -> (key, channel) of the notes that sound, for note offs that carry only an id.
+    /// Fixed capacity, allocated here (at activate).
+    pub(crate) note_ids: NoteIds,
     pub(crate) window_times: Vec<u32>,
     /// Whether each event of the window is a parameter event.
     pub(crate) window_param: Vec<bool>,
@@ -133,6 +136,7 @@ impl Instance {
             ],
             out_flags: vec![0; nparams],
             window: Vec::with_capacity(EVENT_CAP + 1),
+            note_ids: NoteIds::new(),
             window_times: Vec::with_capacity(EVENT_CAP + 1),
             window_param: Vec::with_capacity(EVENT_CAP + 1),
             min_chunk,
