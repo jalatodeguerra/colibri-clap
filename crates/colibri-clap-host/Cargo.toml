@@ -8,7 +8,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+clack-plugin = "0.2.0"
+clack-extensions = { version = "0.2.0", features = ["clack-plugin", "audio-ports", "note-ports", "params", "state", "latency", "tail"] }
 colibri-rt-abi = { workspace = true, features = ["rt"] }
+colibri-runtime = { workspace = true, features = ["activate"] }
+colibri-pack = { workspace = true }
+colibri-std = { workspace = true }
+colibri-clap-native = { path = "../../packages/clap/native" }
 
 [lints]
 workspace = true

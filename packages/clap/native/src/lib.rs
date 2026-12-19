@@ -475,19 +475,24 @@ impl Events {
     }
 }
 
-/// What the host gave a [`Link`]: where its log lines go and what a request for a restart does.
-#[derive(Clone)]
-pub struct LinkHooks {
-    pub log: Rc<dyn Fn(&str)>,
-    pub request_restart: Rc<dyn Fn()>,
+/// What a [`Link`] says to the host: the log lines and the request to restart, kept for the host
+/// layer to take after every call into the Vm (so the link needs no host handle, which would
+/// tie its lifetime to the host's).
+#[derive(Default)]
+pub struct LinkShared {
+    log: RefCell<Vec<String>>,
+    restart: Cell<bool>,
 }
 
-impl Default for LinkHooks {
-    fn default() -> Self {
-        LinkHooks {
-            log: Rc::new(|_| {}),
-            request_restart: Rc::new(|| {}),
-        }
+impl LinkShared {
+    /// The log lines since the last call.
+    pub fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.log.borrow_mut())
+    }
+
+    /// Whether `request_restart` was called since the last call.
+    pub fn take_restart(&self) -> bool {
+        self.restart.replace(false)
     }
 }
 
@@ -501,20 +506,23 @@ pub struct Link {
     params: ParamValues,
     floats: RefCell<HashMap<String, Atomic<f64>>>,
     ints: RefCell<HashMap<String, Atomic<i64>>>,
-    hooks: LinkHooks,
-    restart_wanted: Cell<bool>,
+    shared: Rc<LinkShared>,
 }
 
 impl Link {
-    /// A link over `params`, with the host's hooks.
-    pub fn new(params: ParamValues, hooks: LinkHooks) -> Link {
+    /// A link over `params`.
+    pub fn new(params: ParamValues) -> Link {
         Link {
             params,
             floats: RefCell::default(),
             ints: RefCell::default(),
-            hooks,
-            restart_wanted: Cell::new(false),
+            shared: Rc::default(),
         }
+    }
+
+    /// What the link says to the host (the host layer keeps this and drains it).
+    pub fn shared(&self) -> Rc<LinkShared> {
+        Rc::clone(&self.shared)
     }
 }
 
@@ -546,21 +554,20 @@ impl Link {
 
     /// Writes a line to the host's log.
     pub fn log(&self, message: &str) {
-        (self.hooks.log)(message);
+        self.shared.log.borrow_mut().push(message.to_string());
     }
 
     /// Asks the host to deactivate and activate the plugin again (after a change of latency, for
     /// instance).
     pub fn request_restart(&self) {
-        self.restart_wanted.set(true);
-        (self.hooks.request_restart)();
+        self.shared.restart.set(true);
     }
 }
 
 /// A link with `n` parameters (all 0.0) that logs nowhere, for tests.
 #[colibri::export]
 pub fn test_link(n: i64) -> Link {
-    Link::new(ParamValues::new(n.max(0) as usize), LinkHooks::default())
+    Link::new(ParamValues::new(n.max(0) as usize))
 }
 
 /// The parameter values a plugin saves its state from.
@@ -667,6 +674,18 @@ pub fn state_to_params(data: Bytes, w: &ParamWriter) -> Result<(), String> {
     Ok(())
 }
 
+/// What `hand_over` keeps in the Vm's host state until the host layer takes it.
+pub struct Handoff(pub Option<colibri::Value>);
+
+/// Keeps `value` (the processor `make` built) in the Vm's host state for the host layer, which
+/// takes it with `Vm::remove_state::<Handoff>()`. A function over any type: a Rust caller cannot
+/// name a function that returns a Colibri interface value, so the processor goes to Rust this
+/// way. Not for plugin code.
+#[colibri::export]
+pub fn hand_over(cx: &mut colibri::Ctx<'_>, value: colibri::Value) {
+    cx.insert_state(Handoff(Some(value)));
+}
+
 #[colibri::module]
 fn clap_native(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_class::<AudioIO>()?;
@@ -680,5 +699,6 @@ fn clap_native(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_fn(writer_of::export)?;
     m.add_fn(state_from_params::export)?;
     m.add_fn(state_to_params::export)?;
+    m.add_fn(hand_over::export)?;
     Ok(())
 }

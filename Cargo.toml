@@ -16,6 +16,7 @@ repository = "https://github.com/jalatodeguerra/colibri-clap"
 colibri-rt-abi = { git = "https://github.com/jalatodeguerra/Colibri", rev = "c7b12eaca8fd904ae23cc41612c92526ead19a67" }
 colibri-runtime = { git = "https://github.com/jalatodeguerra/Colibri", rev = "c7b12eaca8fd904ae23cc41612c92526ead19a67", default-features = false }
 colibri-pack = { git = "https://github.com/jalatodeguerra/Colibri", rev = "c7b12eaca8fd904ae23cc41612c92526ead19a67" }
+colibri-std = { git = "https://github.com/jalatodeguerra/Colibri", rev = "c7b12eaca8fd904ae23cc41612c92526ead19a67", default-features = false }
 
 # The binding crate of the `clap` package names `colibri-runtime = "0.1"` (what `colibri bindings`
 # expects of a binding), which is not on crates.io: this is the same patch the project runner and

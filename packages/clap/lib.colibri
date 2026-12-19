@@ -223,7 +223,9 @@ pub fn host_save(p: ParamReader) -> Bytes => current().plugin.save(p)
 
 pub fn host_load(data: Bytes, w: ParamWriter) -> Result[()] => current().plugin.load(data, w)
 
-/// Builds the processor for an activation (the host drops its own references afterwards).
+/// Builds the processor for an activation and leaves it for the host layer (`native.hand_over`:
+/// Rust cannot call a function that returns an interface value, so the value goes through the
+/// Vm's host state).
 pub fn host_make(
     sample_rate: float,
     min_frames: int,
@@ -231,7 +233,7 @@ pub fn host_make(
     in_channels: int,
     out_channels: int,
     link: Link,
-) -> Processor {
+) {
     let cfg = ActivateConfig {
         sample_rate: sample_rate,
         min_frames: min_frames,
@@ -239,7 +241,7 @@ pub fn host_make(
         in_channels: in_channels,
         out_channels: out_channels,
     }
-    return current().make(cfg, link)
+    native.hand_over(current().make(cfg, link))
 }
 
 // ---- for tests (`colibri test`, the interpreter) ----
