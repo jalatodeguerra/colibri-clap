@@ -165,6 +165,17 @@ impl Program {
         Ok(program)
     }
 
+    /// The period of the timer the plugin wants (`Link::start_timer`, or the default one for a
+    /// plugin with buffer slots), if any.
+    pub fn timer_ms(&self) -> Option<u32> {
+        self.shared.timer_ms()
+    }
+
+    /// Frees the buffers the audio side gave back, in every slot of the link.
+    pub fn collect(&self) {
+        self.shared.collect();
+    }
+
     /// What the plugin said through its link since the last call.
     pub fn take_effects(&self) -> Effects {
         Effects {
@@ -247,7 +258,9 @@ impl Program {
             .map_err(|e| format!("the plugin's compiled code is damaged: {e}"))?;
         let l = self.link;
         let make = self.f.make;
-        make.call(
+        // What the constructor asks of the link is the processor's: its ring ends and slots.
+        self.shared.begin_make();
+        let made = make.call(
             &mut self.vm,
             (
                 cfg.sample_rate,
@@ -257,8 +270,10 @@ impl Program {
                 i64::from(cfg.out_channels),
                 l,
             ),
-        )
-        .map_err(|e| err("the plugin's make", e))?;
+        );
+        let checked = self.shared.end_make();
+        made.map_err(|e| err("the plugin's make", e))?;
+        checked?;
         let Some(colibri_clap_native::Handoff(Some(root))) = self.vm.remove_state::<Handoff>()
         else {
             return Err("the plugin's make did not return a processor".to_string());
@@ -277,7 +292,10 @@ impl Program {
             self.min_chunk,
         );
         match built {
-            Ok(instance) => Ok((instance, activation)),
+            Ok(mut instance) => {
+                instance.set_latch(self.shared.audio_slots());
+                Ok((instance, activation))
+            }
             Err(message) => {
                 self.vm.deactivate(activation);
                 Err(message)

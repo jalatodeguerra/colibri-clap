@@ -1,0 +1,5 @@
+[package]
+name = "wavetable"
+
+[dependencies]
+clap = { path = "../../packages/clap" }

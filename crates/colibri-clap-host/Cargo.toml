@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 clack-plugin = "0.2.0"
 clap-sys = "0.5.0"
-clack-extensions = { version = "0.2.0", features = ["clack-plugin", "audio-ports", "note-ports", "params", "state", "latency", "tail", "log"] }
+clack-extensions = { version = "0.2.0", features = ["clack-plugin", "audio-ports", "note-ports", "params", "state", "latency", "tail", "log", "timer"] }
 colibri-rt-abi = { workspace = true, features = ["rt"] }
 colibri-runtime = { workspace = true, features = ["activate"] }
 colibri-pack = { workspace = true }

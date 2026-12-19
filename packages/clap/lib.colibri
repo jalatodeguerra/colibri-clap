@@ -92,6 +92,10 @@ pub const SLEEP = 3
 // `Plugin.split_blocks_at_params`: the shortest part, when it is turned on without a choice
 pub const DEFAULT_MIN_CHUNK = 32
 
+// The end of a `Ring` a caller holds (`Link.ring_float` and the others)
+pub const PRODUCER = 1
+pub const CONSUMER = 2
+
 // `ParamInfo.flags`
 pub const AUTOMATABLE = 1
 pub const STEPPED = 2
@@ -289,6 +293,23 @@ pub fn test_config(sample_rate: float) -> ActivateConfig {
         in_channels: 2,
         out_channels: 2,
     }
+}
+
+/// Calls `make` the way the host does: the rings and slots it asks the link for are the
+/// processor's, and the host's checks of them run. An error names what is wrong.
+pub fn test_make(link: Link, make: fn(ActivateConfig, Link) -> Processor, cfg: ActivateConfig) -> Result[Processor] {
+    link.test_begin_make()
+    let p = make(cfg, link)
+    return match link.test_end_make() {
+        ok(_) => ok(p)
+        err(e) => err(e)
+    }
+}
+
+/// What the host does before each block: latches the buffer slots the processor asked for (and
+/// collects the buffers it gave back).
+pub fn test_latch(link: Link) {
+    link.test_latch()
 }
 
 /// The reader and writer over a link's parameters.

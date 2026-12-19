@@ -17,10 +17,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use colibri::{Atomic, Bytes, NumBuffer, ParamValues, Slice, SliceMut};
+use colibri::{Atomic, BufferSlot, Bytes, NumBuffer, ParamValues, Ring, Slice, SliceMut};
 use colibri_runtime as colibri;
 
+pub mod channels;
 pub mod state;
 
 /// Bits of `AudioIO::transport_flags`: what the host told us of the transport for this block.
@@ -475,13 +477,16 @@ impl Events {
     }
 }
 
-/// What a [`Link`] says to the host: the log lines and the request to restart, kept for the host
-/// layer to take after every call into the Vm (so the link needs no host handle, which would
-/// tie its lifetime to the host's).
+/// What a [`Link`] says to the host and what it keeps for it: the log lines, the request to
+/// restart and the timer, kept for the host layer to take after every call into the Vm (so the
+/// link needs no host handle, which would tie its lifetime to the host's), and the rings and
+/// buffer slots the link made ([`channels`]).
 #[derive(Default)]
 pub struct LinkShared {
     log: RefCell<Vec<String>>,
     restart: Cell<bool>,
+    timer_ms: Cell<Option<u32>>,
+    pub(crate) channels: channels::Channels,
 }
 
 impl LinkShared {
@@ -493,6 +498,38 @@ impl LinkShared {
     /// Whether `request_restart` was called since the last call.
     pub fn take_restart(&self) -> bool {
         self.restart.replace(false)
+    }
+
+    /// The period of the timer the plugin asked for (`Link::start_timer`, or the default one
+    /// that a buffer slot asks for), if it did. The host layer registers one timer with it.
+    pub fn timer_ms(&self) -> Option<u32> {
+        self.timer_ms.get().or_else(|| {
+            self.channels
+                .wants_timer()
+                .then_some(channels::DEFAULT_COLLECT_MS)
+        })
+    }
+
+    /// The processor's constructor is about to run: the rings and slots it asks the link for are
+    /// the audio side's. Forgets what an earlier activation's constructor took.
+    pub fn begin_make(&self) {
+        self.channels.begin_make();
+    }
+
+    /// The constructor has returned: the checks of [`channels`] (a ring end taken by the
+    /// processor needs the other end on the main side). Always ends the audio side.
+    pub fn end_make(&self) -> Result<(), String> {
+        self.channels.end_make()
+    }
+
+    /// The buffer slots the processor asked for: what the host latches before every block.
+    pub fn audio_slots(&self) -> Vec<Arc<dyn channels::ErasedSlot>> {
+        self.channels.audio_slots()
+    }
+
+    /// Frees the buffers the audio side gave back, in every slot of the link (main thread).
+    pub fn collect(&self) {
+        self.channels.collect();
     }
 }
 
@@ -528,6 +565,27 @@ impl Link {
 
 #[colibri::export]
 impl Link {
+    /// Starts the processor's constructor, for tests: the rings and slots asked for until
+    /// `test_end_make` are the processor's (the host does this around `make`).
+    pub fn test_begin_make(&self) {
+        self.shared.begin_make();
+    }
+
+    /// Ends the processor's constructor, for tests: the host's checks of the ends the processor
+    /// holds.
+    pub fn test_end_make(&self) -> Result<(), String> {
+        self.shared.end_make()
+    }
+
+    /// Latches every buffer slot the processor asked for, as the host does before each block
+    /// (for tests), and collects what was given back.
+    pub fn test_latch(&self) {
+        for s in self.shared.audio_slots() {
+            s.latch();
+        }
+        self.shared.collect();
+    }
+
     /// The shared atomic float called `name`; the same cell for every call with that name.
     pub fn atomic_float(&self, name: &str) -> Atomic<f64> {
         self.floats
@@ -561,6 +619,66 @@ impl Link {
     /// instance).
     pub fn request_restart(&self) {
         self.shared.restart.set(true);
+    }
+
+    /// Asks the host for a timer of `period_ms` milliseconds (at least 10): `Plugin.tick` runs
+    /// on the main thread at every tick, and the buffer slots of the link are collected. The
+    /// first request of an instance is the one that counts. A host without the timer extension
+    /// has no timer: `tick` does not run then.
+    pub fn start_timer(&self, period_ms: i64) {
+        let ms = u32::try_from(period_ms.clamp(10, 60_000)).unwrap_or(10);
+        if self.shared.timer_ms.get().is_none() {
+            self.shared.timer_ms.set(Some(ms));
+        }
+    }
+
+    /// The ring called `name` of floats, made with room for `capacity` elements (a power of two)
+    /// the first time and the same ring every time after. `end` is the end *this caller* holds:
+    /// `clap.PRODUCER` (it pushes) or `clap.CONSUMER` (it pops). A ring has one of each: the
+    /// main-thread code (`on_main`, `tick`) holds one, the processor's constructor (`make`) takes
+    /// the other and keeps the handle in a field. Taking an end twice, one end on both sides, a
+    /// different capacity or type, and a processor end with no main-thread end are errors.
+    pub fn ring_float(&self, name: &str, capacity: i64, end: i64) -> Ring<f64> {
+        self.shared.channels.ring(name, capacity, end)
+    }
+
+    /// As `ring_float`, for ints.
+    pub fn ring_int(&self, name: &str, capacity: i64, end: i64) -> Ring<i64> {
+        self.shared.channels.ring(name, capacity, end)
+    }
+
+    /// As `ring_float`, for bools.
+    pub fn ring_bool(&self, name: &str, capacity: i64, end: i64) -> Ring<bool> {
+        self.shared.channels.ring(name, capacity, end)
+    }
+
+    /// The buffer slot called `name` for `f32` buffers: the same slot for every call with that
+    /// name. The main-thread code makes a buffer and `publish`es it, the processor (which asked
+    /// for the slot in `make`) reads `current()` and `swapped()`. The host latches the slot once
+    /// before each block and collects the buffers it gave back on the timer. A slot the
+    /// processor asks for needs the main side to have asked for it too.
+    pub fn slot_f32(&self, name: &str) -> BufferSlot<f32> {
+        self.shared.channels.slot(name)
+    }
+
+    /// As `slot_f32`, for `float` (`f64`) buffers.
+    pub fn slot_f64(&self, name: &str) -> BufferSlot<f64> {
+        self.shared.channels.slot(name)
+    }
+
+    /// As `slot_f32`, for `i32` buffers.
+    pub fn slot_i32(&self, name: &str) -> BufferSlot<i32> {
+        self.shared.channels.slot(name)
+    }
+
+    /// As `slot_f32`, for `int` (`i64`) buffers.
+    pub fn slot_i64(&self, name: &str) -> BufferSlot<i64> {
+        self.shared.channels.slot(name)
+    }
+
+    /// As `slot_f32`, for `u8` buffers.
+    pub fn slot_u8(&self, name: &str) -> BufferSlot<u8> {
+        self.shared.channels.slot(name)
     }
 }
 

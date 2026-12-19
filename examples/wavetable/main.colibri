@@ -1,0 +1,149 @@
+// A plugin that tests what the main thread and the audio code share: a wavetable that the main
+// thread publishes through a `BufferSlot`, and values it sends through a `Ring`. Every tick of
+// the host's timer the plugin makes a new table (all its samples `0.1 * tick`) and sends the tick
+// number; the processor plays the table scaled by the Level parameter on the left channel, and
+// `0.01 * tick` on the right one. The parameter is read once per part of the block, and the plugin
+// asks the host to cut blocks at parameter events (`split_blocks_at_params`), so the level of a
+// change is exact from its frame.
+import clap
+
+const LEVEL = 0
+const TABLE_LEN = 64
+const RING_CAP = 16
+const DRAIN = 16                     // the ring's capacity, a literal bound for the loop
+
+// ---- main thread ----
+class WavePlugin {
+    table: BufferSlot[f32]? = none
+    ticks_tx: Ring[float]? = none
+    ticks: int = 0
+}
+
+impl clap.Plugin for WavePlugin {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor {
+            id: "dev.colibri.wavetable",
+            name: "Colibri Wavetable",
+            vendor: "colibri-clap",
+            description: "Publishes tables and sends values to the audio code through the link",
+            features: ["audio-effect", "stereo", "utility"],
+        }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] {
+        return [
+            clap.ParamInfo { id: LEVEL, name: "Level", min: 0.0, max: 2.0, default: 1.0, flags: clap.AUTOMATABLE },
+        ]
+    }
+
+    fn split_blocks_at_params(self) -> int => clap.DEFAULT_MIN_CHUNK
+
+    fn on_main(self, link: clap.Link) {
+        self.table = some(link.slot_f32("table"))
+        self.ticks_tx = some(link.ring_float("ticks", RING_CAP, clap.PRODUCER))
+        link.start_timer(20)
+    }
+
+    fn tick(self) {
+        self.ticks += 1
+        let t = Buffer[f32](TABLE_LEN)
+        for i in 0..TABLE_LEN {
+            t[i] = f32(0.1 * float(self.ticks))
+        }
+        self.table.expect("on_main ran").publish(t)
+        // a full ring drops the tick: the processor is not running
+        self.ticks_tx.expect("on_main ran").try_push_from(float(self.ticks))
+    }
+}
+
+// ---- audio thread ----
+class WaveProc {
+    params: ParamValues
+    table: BufferSlot[f32]
+    ticks_rx: Ring[float]
+    tick: float = 0.0
+}
+
+fn new_wave(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor {
+    return WaveProc {
+        params: link.params(),
+        table: link.slot_f32("table"),
+        ticks_rx: link.ring_float("ticks", RING_CAP, clap.CONSUMER),
+    }
+}
+
+impl clap.Processor for WaveProc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int {
+        for k in 0..DRAIN {
+            let v = self.ticks_rx.try_pop_or(-1.0)
+            if v >= 0.0 {
+                self.tick = v
+            }
+        }
+        let t = self.table.current()
+        let len = t.len()
+        let level = self.params.get(LEVEL)          // the value at the start of this part
+        let l = io.output(0)
+        let r = io.output(1)
+        let side = f32(self.tick * 0.01)
+        for i in 0..io.frames() {
+            if len > 0 {
+                l[i] = f32(float(t[i % len]) * level)
+            } else {
+                l[i] = f32(0.0)
+            }
+            r[i] = side
+        }
+        return clap.CONTINUE
+    }
+}
+
+fn main() {
+    clap.export(WavePlugin {}, new_wave)
+}
+
+// ---- tests ----
+
+fn io_with(frames: int) -> clap.AudioIO => clap.test_io(frames, 2, 2)
+
+test "a tick publishes a table and a value, and the processor plays them after the latch" {
+    let plugin = WavePlugin {}
+    let link = clap.test_link(1)
+    link.params().set(LEVEL, 0.5)
+    plugin.on_main(link)
+    let proc = clap.test_make(link, new_wave, clap.test_config(48000.0)).expect("make")
+    let io = io_with(8)
+    let ev = clap.test_events()
+    clap.test_latch(link)
+    proc.process(io, ev)
+    assert_eq(io.test_output(0, 3), 0.0)                 // no table yet
+    assert_eq(io.test_output(1, 3), 0.0)
+    plugin.tick()
+    proc.process(io, ev)
+    assert_eq(io.test_output(0, 3), 0.0)                 // published, not latched yet
+    clap.test_latch(link)
+    proc.process(io, ev)
+    assert(io.test_output(0, 3) > 0.049 && io.test_output(0, 3) < 0.051, "0.1 * 0.5: {io.test_output(0, 3)}")
+    assert(io.test_output(1, 5) > 0.0099 && io.test_output(1, 5) < 0.0101, "0.01 * tick")
+    plugin.tick()
+    plugin.tick()
+    clap.test_latch(link)
+    proc.process(io, ev)
+    assert(io.test_output(0, 0) > 0.149 && io.test_output(0, 0) < 0.151, "the newest table: {io.test_output(0, 0)}")
+    assert(io.test_output(1, 0) > 0.0299 && io.test_output(1, 0) < 0.0301, "the last tick")
+}
+
+test "the processor's end must meet a main-thread end" {
+    let link = clap.test_link(1)
+    let r = clap.test_make(link, new_wave, clap.test_config(48000.0))
+    assert(r.is_err(), "no main side asked for the ring or the slot")
+}
+
+test "the main side may ask for its end of a ring again and gets the same ring" {
+    let link = clap.test_link(1)
+    let a = link.ring_float("x", 4, clap.PRODUCER)
+    let b = link.ring_float("x", 4, clap.PRODUCER)
+    assert(a.try_push_from(1.0), "pushes")
+    assert_eq(b.try_pop_or(-1.0), 1.0)
+}

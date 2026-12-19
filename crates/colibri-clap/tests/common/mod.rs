@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use clack_host::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
+use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
 use clack_host::extensions::prelude::*;
 use clack_host::prelude::*;
 
@@ -55,11 +56,46 @@ impl<'a> SharedHandler<'a> for Shared {
     fn request_process(&self) {}
     fn request_callback(&self) {}
 }
+
+/// The timers the plugin registered with the test host: `(id, period in ms)`.
+#[derive(Clone, Default)]
+pub struct Timers(pub std::sync::Arc<Mutex<Vec<(u32, u32)>>>);
+
+/// The host's main-thread handler: it has the timer extension and records what is registered.
+pub struct HostMain(Timers);
+
+impl<'a> MainThreadHandler<'a> for HostMain {}
+
+impl HostTimerImpl for HostMain {
+    fn register_timer(&self, period_ms: u32) -> Result<TimerId, HostError> {
+        let mut t = (self.0).0.lock().unwrap();
+        let id = t.len() as u32 + 1;
+        t.push((id, period_ms));
+        Ok(TimerId(id))
+    }
+
+    fn unregister_timer(&self, timer_id: TimerId) -> Result<(), HostError> {
+        (self.0).0.lock().unwrap().retain(|t| t.0 != timer_id.0);
+        Ok(())
+    }
+}
+
 pub struct Host;
 impl HostHandlers for Host {
     type Shared<'a> = Shared;
-    type MainThread<'a> = ();
+    type MainThread<'a> = HostMain;
     type AudioProcessor<'a> = ();
+
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Shared) {
+        builder.register::<HostTimer>();
+    }
+}
+
+/// Ticks the plugin's timer `timer` once, on this (the main) thread.
+pub fn tick(inst: &mut PluginInstance<Host>, timer: u32) {
+    let h = inst.plugin_handle();
+    let ext = h.get_extension::<PluginTimer>().expect("timer support");
+    ext.on_timer(&h, TimerId(timer));
 }
 
 fn colibri() -> Option<PathBuf> {
@@ -116,7 +152,17 @@ pub fn load(path: &Path, id: &str) -> (PluginEntry, CString) {
 }
 
 pub fn instance(entry: &PluginEntry, id: &CString) -> PluginInstance<Host> {
-    PluginInstance::<Host>::new(|_| Shared, |_| (), entry, id, &host_info()).expect("create")
+    instance_with_timers(entry, id).0
+}
+
+/// An instance and the timers it registers.
+pub fn instance_with_timers(entry: &PluginEntry, id: &CString) -> (PluginInstance<Host>, Timers) {
+    let timers = Timers::default();
+    let t = timers.clone();
+    let inst =
+        PluginInstance::<Host>::new(|_| Shared, move |_| HostMain(t), entry, id, &host_info())
+            .expect("create");
+    (inst, timers)
 }
 
 pub fn input(block: usize, i: usize) -> f32 {
@@ -131,6 +177,8 @@ pub type Out = (u8, u32, u32, f64);
 pub struct Run {
     /// The left output channel of every block, one after the other.
     pub out: Vec<f32>,
+    /// The right output channel of every block.
+    pub out_right: Vec<f32>,
     /// What each block returned. `process` must never return an error (clack would log it
     /// through the host on the audio thread), so a faulted block is a quiet status here.
     pub status: Vec<ProcessStatus>,
@@ -207,6 +255,80 @@ pub fn run_in_with(
     events: &(dyn Fn(usize) -> Vec<In> + Sync),
     options: &Options,
 ) -> Run {
+    run_core(inst, blocks, events, options, None)
+}
+
+/// What the main thread does while the audio thread runs, and how the two keep step: the audio
+/// thread waits before block `b` until the main thread has allowed it (`allow`), and counts the
+/// blocks it has done. A main thread that never calls `allow` lets the audio run free.
+pub struct Gate {
+    allowed: std::sync::atomic::AtomicUsize,
+    done: std::sync::atomic::AtomicUsize,
+    gated: bool,
+}
+
+impl Gate {
+    /// The audio thread may run blocks `0..n`.
+    pub fn allow(&self, n: usize) {
+        self.allowed.store(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// How many blocks the audio thread has finished.
+    pub fn done(&self) -> usize {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Waits until the audio thread has finished `n` blocks.
+    pub fn wait_done(&self, n: usize) {
+        while self.done() < n {
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_allowed(&self, b: usize) {
+        while self.gated && self.allowed.load(std::sync::atomic::Ordering::Acquire) <= b {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// As `run_in`, while `main` runs on the calling thread (the plugin's main thread) next to the
+/// audio thread: lockstep with `Gate::allow` and `wait_done`, or free-running when `gated` is
+/// false (then `main` simply runs while the blocks go by, and the run ends when both are done).
+pub fn run_with_main(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<In> + Sync),
+    gated: bool,
+    main: &mut dyn FnMut(&mut PluginInstance<Host>, &Gate),
+) -> Run {
+    run_core(
+        inst,
+        blocks,
+        events,
+        &Options::default(),
+        Some((gated, main)),
+    )
+}
+
+type MainWork<'a> = (bool, &'a mut dyn FnMut(&mut PluginInstance<Host>, &Gate));
+
+fn run_core(
+    inst: &mut PluginInstance<Host>,
+    blocks: usize,
+    events: &(dyn Fn(usize) -> Vec<In> + Sync),
+    options: &Options,
+    main: Option<MainWork<'_>>,
+) -> Run {
+    let (gated, mut main) = match main {
+        Some((g, m)) => (g, Some(m)),
+        None => (false, None),
+    };
+    let gate = Gate {
+        allowed: std::sync::atomic::AtomicUsize::new(0),
+        done: std::sync::atomic::AtomicUsize::new(0),
+        gated,
+    };
     let cfg = PluginAudioConfiguration {
         sample_rate: SR,
         min_frames_count: 1,
@@ -216,6 +338,7 @@ pub fn run_in_with(
     let proc = inst.activate(|_, _| (), cfg).expect("activate");
     let mut result = Run {
         out: Vec::new(),
+        out_right: Vec::new(),
         status: Vec::new(),
         masks: Vec::new(),
         events: Vec::new(),
@@ -233,6 +356,7 @@ pub fn run_in_with(
             let mut ev_buf = EventBuffer::with_capacity(4096);
             let mut out_ev_buf = EventBuffer::with_capacity(64);
             for b in 0..blocks {
+                gate.wait_allowed(b);
                 if options.resets.contains(&b) {
                     proc.reset();
                 }
@@ -294,10 +418,17 @@ pub fn run_in_with(
                     .masks
                     .push(output_audio.as_raw_buffers()[0].constant_mask);
                 result.out.extend_from_slice(&out_l);
+                result.out_right.extend_from_slice(&out_r);
                 result.events.push(read_events(&out_ev_buf));
+                gate.done.store(b + 1, std::sync::atomic::Ordering::Release);
             }
             proc.stop_processing()
         });
+        if let Some(main) = main.as_deref_mut() {
+            main(inst, &gate);
+        }
+        // whatever the main thread did, the audio thread may finish
+        gate.allow(usize::MAX);
         let stopped = h.join().unwrap();
         inst.deactivate(stopped);
     });

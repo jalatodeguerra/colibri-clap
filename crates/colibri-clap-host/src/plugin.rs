@@ -5,7 +5,7 @@
 //! `&self`); the shared type holds what both threads read (the parameter table and values, the
 //! fault record); the processor owns the [`Instance`] and the activation of the graph it runs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -29,6 +29,7 @@ use clack_extensions::params::{
 };
 use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::tail::{PluginTail, PluginTailImpl, TailLength};
+use clack_extensions::timer::{HostTimer, PluginTimer, PluginTimerImpl, TimerId};
 use clack_plugin::events::Pckn;
 use clack_plugin::events::event_types::{
     ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
@@ -169,6 +170,9 @@ pub struct Main<'a> {
     program: RefCell<Program>,
     host_params: Option<HostParams>,
     host_log: Option<HostLog>,
+    host_timer: Option<HostTimer>,
+    /// The timer the plugin asked for, once the host has given one.
+    timer: Cell<Option<TimerId>>,
 }
 
 impl Main<'_> {
@@ -193,6 +197,47 @@ impl Main<'_> {
     fn pump_program(&self) {
         let effects = self.program.borrow().take_effects();
         self.pump(effects);
+        self.ensure_timer();
+    }
+
+    /// Registers the one timer of the instance when the plugin asked for it (`Link.start_timer`,
+    /// or a buffer slot, which needs its returned buffers collected). A host without the timer
+    /// extension, or that refuses, leaves the plugin without `tick`; the buffers are then
+    /// collected on the host's main-thread callbacks and at the next `publish`.
+    fn ensure_timer(&self) {
+        if self.timer.get().is_some() {
+            return;
+        }
+        let (Some(timer), Some(ms)) = (&self.host_timer, self.program.borrow().timer_ms()) else {
+            return;
+        };
+        match timer.register_timer(&self.host, ms) {
+            Ok(id) => self.timer.set(Some(id)),
+            Err(e) => self.log(LogSeverity::Warning, &format!("no timer: {e}")),
+        }
+    }
+}
+
+impl Drop for Main<'_> {
+    fn drop(&mut self) {
+        if let (Some(timer), Some(id)) = (&self.host_timer, self.timer.take()) {
+            let _ = timer.unregister_timer(&self.host, id);
+        }
+    }
+}
+
+/// The host's timer: the plugin's `tick`, and the buffers the audio side gave back are freed.
+impl PluginTimerImpl for Main<'_> {
+    fn on_timer(&self, timer_id: TimerId) {
+        if self.timer.get() != Some(timer_id) {
+            return;
+        }
+        let ticked = self.program.borrow_mut().tick();
+        if let Err(e) = ticked {
+            self.log(LogSeverity::PluginMisbehaving, &e);
+        }
+        self.program.borrow().collect();
+        self.pump_program();
     }
 }
 
@@ -218,6 +263,7 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {
                 "the host gave audio buffers the plugin cannot use (no 32-bit data, or over 64 channels): its output is silent",
             );
         }
+        self.program.borrow().collect();
         self.pump_program();
     }
 }
@@ -411,7 +457,8 @@ impl<S: ObjectSource> Plugin for ColibriPlugin<S> {
             .register::<PluginParams>()
             .register::<PluginState>()
             .register::<PluginLatency>()
-            .register::<PluginTail>();
+            .register::<PluginTail>()
+            .register::<PluginTimer>();
         #[cfg(feature = "alloc-audit")]
         builder.register::<crate::audit::AllocAudit>();
     }
@@ -444,12 +491,15 @@ impl<S: ObjectSource> ColibriPlugin<S> {
                 Ok((shared, move |shared: &'a Shared<'a>| {
                     let host_params = host.get_extension::<HostParams>();
                     let host_log = host.get_extension::<HostLog>();
+                    let host_timer = host.get_extension::<HostTimer>();
                     let main = Main {
                         host,
                         shared,
                         program: RefCell::new(program),
                         host_params,
                         host_log,
+                        host_timer,
+                        timer: Cell::new(None),
                     };
                     main.pump_program();
                     Ok(main)
@@ -519,6 +569,8 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
         if let Some(activation) = self.activation.take() {
             main.program.borrow_mut().deactivate(activation);
         }
+        // What the audio side gave back is freed now: nothing latches any more.
+        main.program.borrow().collect();
         main.pump_program();
     }
 

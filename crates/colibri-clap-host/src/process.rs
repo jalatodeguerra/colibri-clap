@@ -166,6 +166,11 @@ impl Instance {
             return BlockResult::AlreadyFaulted;
         }
         debug_assert!(block.inputs.len() <= MAX_CHANNELS && block.outputs.len() <= MAX_CHANNELS);
+        // The only place a buffer slot is latched (design 8.4): once per host block, before the
+        // compiled code of any of its parts, never inside it. Compiled code reads `current()`.
+        for slot in &self.latch {
+            slot.latch();
+        }
         let frames = block.frames;
         self.window.clear();
         self.window_times.clear();
