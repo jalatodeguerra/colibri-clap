@@ -24,6 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p colibri-clap-host --all-targets --features alloc-audit -- -D warnings
 
   # The crates build and their tests run on every system. The tests that build and load
   # `gain.clap` need `colibri` and Linux: they skip themselves without `COLIBRI`, and the
@@ -49,9 +50,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          # The repository's workspace, and the generated plugin project (a workspace of its own,
-          # which `Build gain.clap` below puts in `target/ci-plugin-work/cdylib`) with the
-          # target folder it shares with the tests (`COLIBRI_CLAP_TARGET_DIR` below). Each entry
+          # The repository's workspace, and the generated plugin project: a workspace of its own,
+          # which only the `Build gain.clap` step puts in `target/ci-plugin-work/cdylib` (the
+          # tests of `colibri-clap` generate theirs in temporary folders). Both the tests and that
+          # step build it into the target folder `target/ci-plugin-target`
+          # (`COLIBRI_CLAP_TARGET_DIR` below), so that folder is what the cache saves. Each entry
           # is `workspace folder -> its target folder`, relative to the workspace folder.
           workspaces: |
             . -> target
@@ -88,6 +91,9 @@ jobs:
       - run: colibri test examples/gain
       - run: colibri test examples/gesture
       - run: colibri test examples/probe
+      # The host crate with the allocation audit (the feature that counts the allocations of the
+      # audio thread), which the tests below do not turn on.
+      - run: cargo test -p colibri-clap-host --features alloc-audit
       # Builds gain.clap with `colibri-clap build` and loads it (tests/gain.rs).
       - run: cargo test -p colibri-clap
         env:

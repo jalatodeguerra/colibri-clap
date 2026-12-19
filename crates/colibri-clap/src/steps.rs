@@ -240,13 +240,19 @@ pub fn build(opts: &BuildOptions) -> Result<(), String> {
 /// header, the program hash, the options and the shim table, which the check reads, are final.
 pub fn object_record(elf: &[u8]) -> Result<&[u8], String> {
     fn u16_at(b: &[u8], at: usize) -> Option<usize> {
-        Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?).into())
+        Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?).into())
     }
     fn u32_at(b: &[u8], at: usize) -> Option<usize> {
-        usize::try_from(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?)).ok()
+        usize::try_from(u32::from_le_bytes(
+            b.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+        .ok()
     }
     fn u64_at(b: &[u8], at: usize) -> Option<usize> {
-        usize::try_from(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?)).ok()
+        usize::try_from(u64::from_le_bytes(
+            b.get(at..at.checked_add(8)?)?.try_into().ok()?,
+        ))
+        .ok()
     }
     let bad = || "the object file is not a little-endian ELF64 file this tool can read".to_string();
     if elf.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
@@ -261,10 +267,10 @@ pub fn object_record(elf: &[u8]) -> Result<&[u8], String> {
         let h = shoff.checked_add(i.checked_mul(shentsize)?)?;
         // (type, file offset, size, link)
         Some((
-            u32_at(elf, h + 4)?,
-            u64_at(elf, h + 24)?,
-            u64_at(elf, h + 32)?,
-            u32_at(elf, h + 40)?,
+            u32_at(elf, h.checked_add(4)?)?,
+            u64_at(elf, h.checked_add(24)?)?,
+            u64_at(elf, h.checked_add(32)?)?,
+            u32_at(elf, h.checked_add(40)?)?,
         ))
     };
     for i in 0..shnum {
@@ -272,26 +278,34 @@ pub fn object_record(elf: &[u8]) -> Result<&[u8], String> {
             continue;
         };
         let (_, str_off, str_size, _) = section(link).ok_or_else(bad)?;
-        let strtab = elf.get(str_off..str_off + str_size).ok_or_else(bad)?;
+        let strtab = elf
+            .get(str_off..str_off.checked_add(str_size).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
         for sym in 0..size / 24 {
-            let at = off + sym * 24;
+            let at = sym
+                .checked_mul(24)
+                .and_then(|d| off.checked_add(d))
+                .ok_or_else(bad)?;
             let name = u32_at(elf, at).ok_or_else(bad)?;
             let rest = strtab.get(name..).ok_or_else(bad)?;
             if rest.get(..14) != Some(&b"colibri_object"[..]) || rest.get(14) != Some(&0) {
                 continue;
             }
             let (shndx, value, len) = (
-                u16_at(elf, at + 6).ok_or_else(bad)?,
-                u64_at(elf, at + 8).ok_or_else(bad)?,
-                u64_at(elf, at + 16).ok_or_else(bad)?,
+                u16_at(elf, at.checked_add(6).ok_or_else(bad)?).ok_or_else(bad)?,
+                u64_at(elf, at.checked_add(8).ok_or_else(bad)?).ok_or_else(bad)?,
+                u64_at(elf, at.checked_add(16).ok_or_else(bad)?).ok_or_else(bad)?,
             );
             let (kind, sec_off, sec_size, _) = section(shndx).ok_or_else(bad)?;
             // 8 is SHT_NOBITS: no bytes in the file
-            if kind == 8 || value.checked_add(len).is_none_or(|end| end > sec_size) {
+            let end = value.checked_add(len).filter(|&end| end <= sec_size);
+            let (Some(end), false) = (end, kind == 8) else {
                 return Err(bad());
-            }
-            return elf
-                .get(sec_off + value..sec_off + value + len)
+            };
+            let (from, to) = (sec_off.checked_add(value), sec_off.checked_add(end));
+            return from
+                .zip(to)
+                .and_then(|(from, to)| elf.get(from..to))
                 .ok_or_else(bad);
         }
     }
@@ -444,5 +458,93 @@ mod tests {
         let long = elf_with("colibri_object", b"..RECORD..", 2, 60);
         assert!(object_record(&long).is_err());
         assert!(object_record(b"not an elf file").is_err());
+    }
+
+    fn put_u64(elf: &mut [u8], at: usize, v: u64) {
+        elf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn get_u64(elf: &[u8], at: usize) -> usize {
+        u64::from_le_bytes(elf[at..at + 8].try_into().unwrap()) as usize
+    }
+
+    /// The file offset of section header `i` of a file made by `elf_with`.
+    fn header_at(elf: &[u8], i: usize) -> usize {
+        get_u64(elf, 0x28) + 64 * i
+    }
+
+    #[test]
+    fn a_section_table_at_the_end_of_the_address_space_is_refused() {
+        let mut elf = elf_with("colibri_object", b"..RECORD..", 2, 6);
+        put_u64(&mut elf, 0x28, u64::MAX - 2);
+        assert!(object_record(&elf).is_err());
+        put_u64(&mut elf, 0x28, u64::MAX);
+        assert!(object_record(&elf).is_err());
+    }
+
+    #[test]
+    fn sections_with_huge_offsets_and_sizes_are_refused() {
+        let good = elf_with("colibri_object", b"..RECORD..", 2, 6);
+        // (section, field offset in its header): the data, the symbol table, the string table
+        for (section, field) in [(1, 24), (1, 32), (2, 24), (2, 32), (3, 24), (3, 32)] {
+            for v in [u64::MAX, u64::MAX - 1, u64::MAX - 7, 1 << 63] {
+                let mut elf = good.clone();
+                let at = header_at(&elf, section) + field;
+                put_u64(&mut elf, at, v);
+                let _ = object_record(&elf); // must not panic
+                if ![(1, 32), (2, 32)].contains(&(section, field)) {
+                    // (a data section claiming more bytes than the file has is harmless: the
+                    // symbol's range is what is checked)
+                    assert!(object_record(&elf).is_err(), "{section} {field} {v:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_symbol_value_near_the_end_of_the_address_space_is_refused() {
+        let good = elf_with("colibri_object", b"..RECORD..", 2, 6);
+        let sym_off = get_u64(&good, header_at(&good, 2) + 24);
+        for (field, v) in [
+            (8, u64::MAX),
+            (8, u64::MAX - 3),
+            (16, u64::MAX),
+            (16, u64::MAX - 3),
+        ] {
+            let mut elf = good.clone();
+            put_u64(&mut elf, sym_off + 24 + field, v);
+            assert!(object_record(&elf).is_err(), "{field} {v:#x}");
+        }
+        // a value + length that wraps to a small number
+        let mut elf = good.clone();
+        put_u64(&mut elf, sym_off + 24 + 8, u64::MAX - 1);
+        put_u64(&mut elf, sym_off + 24 + 16, 4);
+        assert!(object_record(&elf).is_err());
+    }
+
+    #[test]
+    fn single_byte_damage_to_an_object_never_panics() {
+        let good = elf_with("colibri_object", b"..RECORD..", 2, 6);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..4000 {
+            let mut elf = good.clone();
+            let at = next() % elf.len();
+            elf[at] = next() as u8;
+            let _ = object_record(&elf);
+        }
+        // every byte, with the extreme values
+        for at in 0..good.len() {
+            for v in [0u8, 0xff, 0x80, 0x7f] {
+                let mut elf = good.clone();
+                elf[at] = v;
+                let _ = object_record(&elf);
+            }
+        }
     }
 }

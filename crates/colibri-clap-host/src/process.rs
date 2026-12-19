@@ -884,21 +884,33 @@ mod tests {
     fn the_parameter_output_of_a_reset_is_dropped_and_a_gesture_stays_as_it_was() {
         let mut r = rig(
             Script {
-                reset_out: vec![(2, 0, 0.0, 0), (1, 0, 0.5, 0), (0, 1, 0.75, 0)],
+                // a gesture is opened by a block, before the reset
+                out: vec![(2, 1, 0.0, 0)],
+                // what the reset asks is dropped, an end for the open gesture too
+                reset_out: vec![
+                    (2, 0, 0.0, 0),
+                    (1, 0, 0.5, 0),
+                    (0, 1, 0.75, 0),
+                    (3, 1, 0.0, 0),
+                ],
                 ..Script::default()
             },
             2,
         );
+        run(&mut r, 8, &mut lists(vec![]));
+        assert_eq!(r.inst.io.out_events.open, 1);
         r.inst.reset().unwrap();
         assert_eq!(r.inst.io.out_events.len, 0);
         assert_eq!(
             (r.inst.io.out_events.open, r.inst.io.out_events.dropped),
-            (0, 0)
+            (1, 0),
+            "the open gesture stays open"
         );
+        assert_eq!(r.inst.out_view().open_ids().collect::<Vec<_>>().len(), 1);
         assert_eq!(r.inst.params.get(0), Some(0.0), "the value was not stored");
         assert_eq!(r.inst.params.get(1), Some(0.0));
         assert!(!r.inst.is_faulted());
-        // the next block carries nothing from it
+        // the next block carries nothing from it (its own begin is for a gesture already open)
         let mut h = lists(vec![]);
         run(&mut r, 8, &mut h);
         assert!(h.out.is_empty(), "{:?}", h.out);

@@ -99,6 +99,49 @@ impl FaultCell {
     }
 }
 
+/// The report of unusable host buffers: one per activation, however many blocks are bad.
+struct BadBuffers(std::sync::atomic::AtomicU8);
+
+impl BadBuffers {
+    const NONE: u8 = 0;
+    const PENDING: u8 = 1;
+    const REPORTED: u8 = 2;
+
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::NONE))
+    }
+
+    /// Audio thread: true only the first time since `reset`, when the main thread is to be asked
+    /// for a callback.
+    fn report(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::NONE,
+                Self::PENDING,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    /// Main thread: true once for a report, until the next `reset`.
+    fn take(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::REPORTED,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    /// Activation: the next occurrence is reported again.
+    fn reset(&self) {
+        self.0.store(Self::NONE, Ordering::Release);
+    }
+}
+
 /// What both threads read.
 pub struct Shared<'a> {
     host: HostSharedHandle<'a>,
@@ -106,8 +149,8 @@ pub struct Shared<'a> {
     params: ParamValues,
     fault: FaultCell,
     /// Set by the audio thread when the host's buffers are unusable (no allocation, no call into
-    /// the host); the main thread logs it once.
-    bad_buffers: AtomicBool,
+    /// the host); the main thread logs it once for each activation.
+    bad_buffers: BadBuffers,
     sidechain: bool,
     object: usize,
 }
@@ -164,7 +207,7 @@ impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {
                 &describe_fault(view.as_ref(), &fault),
             );
         }
-        if self.shared.bad_buffers.swap(false, Ordering::Acquire) {
+        if self.shared.bad_buffers.take() {
             self.log(
                 LogSeverity::PluginMisbehaving,
                 "the host gave audio buffers the plugin cannot use (no 32-bit data, or over 64 channels): its output is silent",
@@ -377,7 +420,7 @@ impl<S: ObjectSource> ColibriPlugin<S> {
                     table: Arc::new(program.table.clone()),
                     params: program.params.clone(),
                     fault: FaultCell::default(),
-                    bad_buffers: AtomicBool::new(false),
+                    bad_buffers: BadBuffers::new(),
                     sidechain: program.sidechain,
                     object: S::object() as usize,
                 };
@@ -436,6 +479,7 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
                 "the plugin's ports have more than {MAX_CHANNELS} channels"
             )));
         }
+        shared.bad_buffers.reset();
         let mut program = main.program.borrow_mut();
         // SAFETY: `S::object()` is the address of the linked record.
         let (inst, activation) = unsafe { program.activate(&cfg, S::object()) }.map_err(failure)?;
@@ -500,8 +544,9 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
             if let Some(out) = outs.first_mut() {
                 silence_port(out, frames);
             }
-            self.shared.bad_buffers.store(true, Ordering::Release);
-            self.shared.host.request_callback();
+            if self.shared.bad_buffers.report() {
+                self.shared.host.request_callback();
+            }
             return Ok(ProcessStatus::Sleep);
         };
         let block = BlockIo {
@@ -772,5 +817,17 @@ mod tests {
         assert!(data.iter().all(|c| c.iter().all(|x| *x == 0.0)));
         assert_eq!(all_channels(2), 0b11);
         assert_eq!(all_channels(64), u64::MAX);
+    }
+
+    #[test]
+    fn unusable_buffers_are_reported_once_for_an_activation() {
+        let b = BadBuffers::new();
+        assert!(!b.take(), "nothing to report yet");
+        assert!(b.report(), "the first bad block asks for a callback");
+        assert!(!b.report(), "the next ones do not");
+        assert!(b.take(), "the main thread logs once");
+        assert!(!b.report() && !b.take(), "and not again while it persists");
+        b.reset();
+        assert!(b.report() && b.take(), "a new activation reports again");
     }
 }

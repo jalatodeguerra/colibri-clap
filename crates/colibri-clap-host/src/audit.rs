@@ -170,3 +170,32 @@ mod on {
 
 #[cfg(feature = "alloc-audit")]
 pub use on::AllocAudit;
+
+#[cfg(all(test, feature = "alloc-audit"))]
+mod tests {
+    use super::*;
+
+    fn allocate() {
+        let v: Vec<u8> = Vec::with_capacity(4096);
+        std::hint::black_box(&v);
+    }
+
+    // The counter is process-wide, so the cases run in one test: parallel tests that arm their
+    // threads would otherwise add to it.
+    #[test]
+    fn only_an_armed_thread_is_counted() {
+        // positive control: an unarmed allocation is not counted (other threads are unarmed too)
+        let before = count();
+        allocate();
+        assert_eq!(count(), before, "unarmed");
+        let before = count();
+        {
+            let _armed = Armed::new();
+            allocate();
+        }
+        assert!(count() > before, "armed");
+        let before = count();
+        allocate();
+        assert_eq!(count(), before, "unarmed again after the guard");
+    }
+}
