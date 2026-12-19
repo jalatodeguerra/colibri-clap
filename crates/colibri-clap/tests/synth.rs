@@ -11,7 +11,7 @@ use clack_extensions::note_ports::{
     NoteDialect, NoteDialects, NotePortInfoBuffer, PluginNotePorts,
 };
 use clack_extensions::params::PluginParams;
-use common::{BLOCK, In, instance, load, run_in};
+use common::{BLOCK, In, Options, instance, load, run_in, run_in_with};
 
 const ID: &str = "dev.colibri.synth";
 const DECAY: u32 = 0;
@@ -180,6 +180,51 @@ fn a_note_off_by_an_unknown_or_spent_note_id_is_dropped() {
             "block {b}: the off for the spent id changed the sound (it cut note 3)"
         );
     }
+}
+
+/// A host that reuses one note id (0) for every note: an off with a key must release that key,
+/// whatever other keys hold the same id.
+#[test]
+fn a_host_that_reuses_a_note_id_across_keys_hangs_no_note() {
+    let Some(path) = synth_clap() else { return };
+    let (entry, id) = load(&path, ID);
+    let mut inst = instance(&entry, &id);
+    let r = run_in(&mut inst, 50, &|b| match b {
+        0 => vec![In::Param(0, DECAY, 0.05)],
+        2 => vec![In::NoteOnId(0, 60, 0, 1.0), In::NoteOnId(0, 64, 0, 1.0)],
+        20 => vec![In::NoteOff(0, 60, 0.0)],
+        30 => vec![In::NoteOff(0, 64, 0.0)],
+        _ => vec![],
+    });
+    let block = |b: usize| &r.out[b * BLOCK..(b + 1) * BLOCK];
+    assert!(peak(block(10)) > 0.1, "the notes sound");
+    assert!(peak(block(25)) > 0.1, "key 64 holds after key 60 ended");
+    assert_eq!(peak(&r.out[45 * BLOCK..]), 0.0, "nothing hangs");
+}
+
+/// A host that stops and starts processing (a sleep and wake) does not end the voices: a note
+/// that began with an id is still ended by an off with only that id.
+#[test]
+fn a_restart_of_processing_keeps_the_note_ids_of_the_held_notes() {
+    let Some(path) = synth_clap() else { return };
+    let (entry, id) = load(&path, ID);
+    let mut inst = instance(&entry, &id);
+    let r = run_in_with(
+        &mut inst,
+        50,
+        &|b| match b {
+            0 => vec![In::Param(0, DECAY, 0.05)],
+            2 => vec![In::NoteOnId(0, 60, 7, 1.0)],
+            20 => vec![In::NoteOffId(0, 7)],
+            _ => vec![],
+        },
+        &Options {
+            restarts: vec![10],
+            ..Options::default()
+        },
+    );
+    assert!(r.out[15 * BLOCK..16 * BLOCK].iter().any(|x| x.abs() > 0.1));
+    assert_eq!(peak(&r.out[45 * BLOCK..]), 0.0, "the note was released");
 }
 
 #[test]

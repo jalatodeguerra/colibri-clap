@@ -233,6 +233,8 @@ pub struct Run {
 pub struct Options {
     /// Blocks that the host `reset`s the plugin before.
     pub resets: Vec<usize>,
+    /// Blocks that the host stops and starts processing before (a sleep and wake): no reset.
+    pub restarts: Vec<usize>,
 }
 
 /// An input event the test host sends: the frame in the block and what happens there.
@@ -407,6 +409,12 @@ fn run_core(
                 if options.resets.contains(&b) {
                     proc.reset();
                 }
+                if options.restarts.contains(&b) {
+                    proc = proc
+                        .stop_processing()
+                        .start_processing()
+                        .expect("start_processing");
+                }
                 for i in 0..BLOCK {
                     in_l[i] = input(b, i);
                     in_r[i] = -input(b, i);
@@ -422,16 +430,12 @@ fn run_core(
                             Pckn::match_all(),
                             v,
                         )),
-                        In::NoteOn(t, key, v) => ev_buf.push(&NoteOnEvent::new(
-                            t,
-                            Pckn::new(0u16, 0u16, key, Match::All),
-                            v,
-                        )),
-                        In::NoteOff(t, key, v) => ev_buf.push(&NoteOffEvent::new(
-                            t,
-                            Pckn::new(0u16, 0u16, key, Match::All),
-                            v,
-                        )),
+                        In::NoteOn(t, key, v) => {
+                            ev_buf.push(&NoteOnEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
+                        }
+                        In::NoteOff(t, key, v) => {
+                            ev_buf.push(&NoteOffEvent::new(t, Pckn::new(0u16, 0u16, key, 0u32), v))
+                        }
                         In::NoteOnId(t, key, id, v) => {
                             ev_buf.push(&NoteOnEvent::new(t, Pckn::new(0u16, 0u16, key, id), v))
                         }
