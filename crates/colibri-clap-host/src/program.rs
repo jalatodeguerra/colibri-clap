@@ -7,12 +7,14 @@
 
 use std::rc::Rc;
 
-use colibri_clap_native::{Handoff, Link, LinkShared, ParamReader, ParamWriter};
+use colibri_clap_native::{Link, LinkShared, ParamReader, ParamWriter};
 use colibri_pack::Pack;
 use colibri_rt_abi::object::{Entry as ObjEntry, ObjectView};
 use colibri_rt_abi::rt::RtTableBuilder;
 use colibri_rt_abi::{FAULT_ASSERT, FAULT_BOUNDS, FAULT_PANIC, Fault, fault_name};
-use colibri_runtime::{Activation, Bytes, Entry, Fn, Handle, ParamValues, Vm, program_id};
+use colibri_runtime::{
+    Activation, Bytes, Entry, Fn, Handle, ParamValues, RingEndHold, Value, Vm, program_id,
+};
 
 use crate::instance::{Entries, Instance, ProcessFn, ResetFn, shim_of};
 use crate::params::{Descriptor, ParamTable};
@@ -53,7 +55,7 @@ struct Fns {
     split: Fn<(), i64>,
     save: Fn<(Handle<ParamReader>,), Bytes>,
     load: Fn<(Bytes, Handle<ParamWriter>), Result<(), String>>,
-    make: Fn<MakeArgs, ()>,
+    make: Fn<MakeArgs, Value>,
 }
 
 /// The Vm of one plugin instance and what was read from it when it loaded.
@@ -62,6 +64,10 @@ pub struct Program {
     f: Fns,
     link: Handle<Link>,
     shared: Rc<LinkShared>,
+    /// The processor's end of every ring it took, held while the graph is active: a copy of a
+    /// ring outside the graph cannot use that end from the main thread. Dropped after the audio
+    /// side has stopped ([`Program::deactivate`]).
+    holds: Vec<RingEndHold>,
     program_bytes: Vec<u8>,
     pub descriptor: Descriptor,
     pub table: ParamTable,
@@ -151,6 +157,7 @@ impl Program {
             f,
             link,
             shared,
+            holds: Vec::new(),
             program_bytes,
             descriptor,
             table,
@@ -260,6 +267,21 @@ impl Program {
         let view = unsafe { ObjectView::from_ptr(object) }
             .map_err(|e| format!("the plugin's compiled code is damaged: {e}"))?;
         let root = self.make_processor(cfg)?;
+        let activated = self.activate_made(cfg, &view, root);
+        if activated.is_err() {
+            // no processor runs: what its constructor asked of the link is nobody's now
+            self.shared.abort_make();
+        }
+        activated
+    }
+
+    /// The rest of [`Program::activate`]: `root` is the processor `make` built.
+    fn activate_made(
+        &mut self,
+        cfg: &ActivateCfg,
+        view: &ObjectView<'_>,
+        root: Value,
+    ) -> Result<(Box<Instance>, Activation), String> {
         if let Err(e) = self.vm.quiesce() {
             self.discard(root);
             return Err(err("quiescing the Vm", e));
@@ -275,30 +297,39 @@ impl Program {
             .vm
             .activate_object_with_shims(root, view.as_bytes(), &id, &|n| shim_of(n))
             .map_err(|e| format!("the processor cannot be handed to compiled code: {e}"))?;
+        // The activation holds the audio side of every slot of the graph (the host latches
+        // through it, once per block); the ends of the rings the processor took are held here,
+        // for as long as the graph is active.
+        self.holds.clear();
+        match self.shared.hold_audio_ends() {
+            Ok(holds) => self.holds = holds,
+            Err(message) => {
+                self.vm.deactivate(activation);
+                return Err(message);
+            }
+        }
         let built = build_instance(
-            &view,
+            view,
             &activation,
             self.params.clone(),
             cfg.sample_rate,
             self.min_chunk,
         );
         match built {
-            Ok(mut instance) => {
-                instance.set_latch(self.shared.audio_slots());
-                Ok((instance, activation))
-            }
+            Ok(instance) => Ok((instance, activation)),
             Err(message) => {
-                self.vm.deactivate(activation);
+                self.deactivate(activation);
                 Err(message)
             }
         }
     }
 
     /// Runs the plugin's `make` and takes the processor it built. What `make` asks of the link is
-    /// the processor's (its ring ends and slots), and the checks of those run after it. Whatever
-    /// the outcome, nothing is left in the Vm's state: a processor built by a `make` whose checks
-    /// failed is dropped here, not kept for a later activation to find.
-    fn make_processor(&mut self, cfg: &ActivateCfg) -> Result<colibri_runtime::Value, String> {
+    /// the processor's (its ring ends and slots), and the checks of those run after it. A `make`
+    /// that failed, or whose checks failed, leaves nothing: the processor it built is dropped
+    /// here and the processor's claims on the link are forgotten (the main side can ask for its
+    /// ends).
+    fn make_processor(&mut self, cfg: &ActivateCfg) -> Result<Value, String> {
         let l = self.link;
         let make = self.f.make;
         self.shared.begin_make();
@@ -314,25 +345,16 @@ impl Program {
             ),
         );
         let checked = self.shared.end_make();
-        let root = match self.vm.remove_state::<Handoff>() {
-            Some(Handoff(root)) => root,
-            None => None,
-        };
-        let failure = match (made, checked) {
-            (Err(e), _) => Some(err("the plugin's make", e)),
-            (Ok(()), Err(message)) => Some(message),
-            (Ok(()), Ok(())) if root.is_none() => {
-                Some("the plugin's make did not return a processor".to_string())
+        match (made, checked) {
+            (Ok(root), Ok(())) => Ok(root),
+            (Ok(root), Err(message)) => {
+                self.shared.abort_make();
+                self.discard(root);
+                Err(message)
             }
-            (Ok(()), Ok(())) => None,
-        };
-        match (failure, root) {
-            (None, Some(root)) => Ok(root),
-            (failure, root) => {
-                if let Some(root) = root {
-                    self.discard(root);
-                }
-                Err(failure.unwrap_or_else(|| "the plugin's make built no processor".to_string()))
+            (Err(e), _) => {
+                self.shared.abort_make();
+                Err(err("the plugin's make", e))
             }
         }
     }
@@ -341,15 +363,19 @@ impl Program {
     /// root (a class object must be released by the engine, and a debug engine says so when one
     /// is dropped), so the root goes through the activation and back: the walk frees it if it
     /// refuses it, and the deactivation frees it if not.
-    fn discard(&mut self, root: colibri_runtime::Value) {
+    fn discard(&mut self, root: Value) {
         if let Ok(activation) = self.vm.activate(root) {
             self.vm.deactivate(activation);
         }
     }
 
-    /// Takes the graph back.
+    /// Takes the graph back, then lets go of the ring ends held for it (the audio side has
+    /// stopped: the caller deactivates after the last `process`).
     pub fn deactivate(&mut self, activation: Activation) {
         self.vm.deactivate(activation);
+        self.holds.clear();
+        // no processor now: what its constructor asked of the link is nobody's
+        self.shared.abort_make();
     }
 }
 
@@ -581,11 +607,11 @@ mod tests {
         let mut p = fixture("lonely_end").expect("the program");
         let e = p.make_processor(&CFG).unwrap_err();
         assert!(e.contains("`lonely`"), "{e}");
-        assert!(
-            p.vm.remove_state::<Handoff>().is_none(),
-            "the processor `make` built was left in the Vm's state"
-        );
-        // the audio side of the link is ended too: the main side can ask for its ends again
+        // the processor's claims are forgotten: the main side can ask for the very end the
+        // processor had taken (`lonely` was its consumer end), and the slot is nobody's
+        let link = p.vm.get(p.link).expect("the link");
+        let _rx = link.consumer_float("lonely", 4);
         assert!(p.shared.audio_slots().is_empty());
+        drop(link);
     }
 }

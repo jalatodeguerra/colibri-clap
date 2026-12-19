@@ -7,9 +7,10 @@ use crate::BuildOptions;
 use crate::cargo_project::{self, LIB_RS};
 use crate::gates;
 
-/// The interface the processor of a plugin implements, with the methods the host calls: the role
+/// The interface the processor of a plugin implements (qualified: it is the clap package's, not
+/// one of the entry file's), with the methods the host calls: the role
 /// of `process` is 1 and the role of `reset` 2 (`colibri-clap-host`'s `ROLE_*`).
-pub const IMPLEMENTS: &str = "Processor:process,reset";
+pub const IMPLEMENTS: &str = "clap.Processor:process,reset";
 
 /// How many iterations a loop of unknown trip count is taken to run in the budget estimate: the
 /// channel loops of a plugin (at most 64 channels).

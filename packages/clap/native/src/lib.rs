@@ -423,13 +423,16 @@ impl Events {
 
     /// The key of a note event. A `NOTE_OFF` with key `-1` means every note of its channel
     /// (every channel if `channel(i)` is `-1` too): an "all notes off", or a note ended by its
-    /// id alone. A `NOTE_ON` always has a key.
+    /// id alone (the note id is not carried yet, so that off releases every voice). A `NOTE_ON`
+    /// always has a key. Indexing an array by the key or the channel of a `NOTE_OFF` faults when
+    /// it is `-1`: check first.
     #[colibri(io = "event_id")]
     pub fn key(&self, i: i64) -> i64 {
         self.id[self.at(i)]
     }
 
-    /// The MIDI channel of event `i`; `-1` for a `NOTE_OFF` that is for every channel.
+    /// The MIDI channel of event `i`; `-1` for a `NOTE_OFF` that is for every channel (check
+    /// before indexing an array by it).
     #[colibri(io = "event_chan")]
     pub fn channel(&self, i: i64) -> i64 {
         self.chan[self.at(i)]
@@ -554,7 +557,20 @@ impl LinkShared {
         self.channels.end_make()
     }
 
-    /// The buffer slots the processor asked for: what the host latches before every block.
+    /// The processor that `begin_make` started will not be activated: forgets what its
+    /// constructor asked for (a failed `make` or a failed check).
+    pub fn abort_make(&self) {
+        self.channels.abort_make();
+    }
+
+    /// Holds the processor's end of every ring it took (see [`channels`]): the guards go in the
+    /// host's activation state and drop after the audio side stopped.
+    pub fn hold_audio_ends(&self) -> Result<Vec<colibri_runtime::RingEndHold>, String> {
+        self.channels.hold_audio_ends()
+    }
+
+    /// The buffer slots the processor asked for: what a link with no activation (a `test_link`)
+    /// latches. A running plugin's slots are latched by the activation.
     pub fn audio_slots(&self) -> Vec<Arc<dyn channels::ErasedSlot>> {
         self.channels.audio_slots()
     }
@@ -895,18 +911,6 @@ pub fn state_to_params(data: Bytes, w: &ParamWriter) -> Result<(), String> {
     Ok(())
 }
 
-/// What `hand_over` keeps in the Vm's host state until the host layer takes it.
-pub struct Handoff(pub Option<colibri::Value>);
-
-/// Keeps `value` (the processor `make` built) in the Vm's host state for the host layer, which
-/// takes it with `Vm::remove_state::<Handoff>()`. A function over any type: a Rust caller cannot
-/// name a function that returns a Colibri interface value, so the processor goes to Rust this
-/// way. Not for plugin code.
-#[colibri::export]
-pub fn hand_over(cx: &mut colibri::Ctx<'_>, value: colibri::Value) {
-    cx.insert_state(Handoff(Some(value)));
-}
-
 #[colibri::module]
 fn clap_native(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_class::<AudioIO>()?;
@@ -931,7 +935,6 @@ fn clap_native(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_fn(writer_of::export)?;
     m.add_fn(state_from_params::export)?;
     m.add_fn(state_to_params::export)?;
-    m.add_fn(hand_over::export)?;
     Ok(())
 }
 

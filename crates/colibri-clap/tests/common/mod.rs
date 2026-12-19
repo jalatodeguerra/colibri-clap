@@ -7,6 +7,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
 use clack_host::events::event_types::{
     MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent,
@@ -52,7 +53,23 @@ pub fn audited_allocations(inst: &mut PluginInstance<Host>) -> u64 {
     unsafe { (ext.0.as_ptr().as_ref().count)(ext.0.plugin_ptr().as_ptr().cast()) }
 }
 
-pub struct Shared;
+/// What the plugin logged through the host's log extension: `"Severity: message"`.
+#[derive(Clone, Default)]
+pub struct Logs(pub std::sync::Arc<Mutex<Vec<String>>>);
+
+#[derive(Default)]
+pub struct Shared(Logs);
+
+impl HostLogImpl for Shared {
+    fn log(&self, severity: LogSeverity, message: &str) {
+        (self.0)
+            .0
+            .lock()
+            .unwrap()
+            .push(format!("{severity:?}: {message}"));
+    }
+}
+
 impl<'a> SharedHandler<'a> for Shared {
     fn request_restart(&self) {}
     fn request_process(&self) {}
@@ -90,6 +107,7 @@ impl HostHandlers for Host {
 
     fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Shared) {
         builder.register::<HostTimer>();
+        builder.register::<HostLog>();
     }
 }
 
@@ -159,12 +177,28 @@ pub fn instance(entry: &PluginEntry, id: &CString) -> PluginInstance<Host> {
 
 /// An instance and the timers it registers.
 pub fn instance_with_timers(entry: &PluginEntry, id: &CString) -> (PluginInstance<Host>, Timers) {
+    let (inst, timers, _) = instance_with_logs(entry, id);
+    (inst, timers)
+}
+
+/// An instance, the timers it registers and what it logs.
+pub fn instance_with_logs(
+    entry: &PluginEntry,
+    id: &CString,
+) -> (PluginInstance<Host>, Timers, Logs) {
     let timers = Timers::default();
     let t = timers.clone();
-    let inst =
-        PluginInstance::<Host>::new(|_| Shared, move |_| HostMain(t), entry, id, &host_info())
-            .expect("create");
-    (inst, timers)
+    let logs = Logs::default();
+    let l = logs.clone();
+    let inst = PluginInstance::<Host>::new(
+        move |_| Shared(l),
+        move |_| HostMain(t),
+        entry,
+        id,
+        &host_info(),
+    )
+    .expect("create");
+    (inst, timers, logs)
 }
 
 pub fn input(block: usize, i: usize) -> f32 {

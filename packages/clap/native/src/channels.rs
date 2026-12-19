@@ -18,17 +18,23 @@
 //! buffer the compiled code reads, tear a ring's element). A wrapper cannot be stored in the
 //! processor either: the activation walk refuses every host object.
 //!
-//! **Slots.** The link keeps every `BufferSlot` it made, so that the host can latch the ones the
-//! processor asked for before each block (the activation walk of the core knows them, but its
-//! list is not reachable through the runtime's `Activation`), and collect the buffers the audio
-//! side gave back from the main thread's timer.
+//! **Slots.** The link keeps every `BufferSlot` it made, to collect the buffers the audio side
+//! gave back from the main thread's timer. It does not latch them for the audio side: the host
+//! latches through the core's `Activation::latch_slots` (every slot of the activated graph,
+//! whoever made it), and the activation holds the audio side of each slot for as long as it is
+//! active, so a copy of a handle that the plugin kept outside the graph (a module global) cannot
+//! `latch` or read it from the main thread: it fails "busy".
+//!
+//! **Holds.** The same goes for the ring ends the processor took: the host holds each of them
+//! with `Ring::hold_end` for the life of the activation ([`Channels::hold_audio_ends`]), so a
+//! `try_pop_or` or `try_push_from` of a stashed copy on the main thread fails "busy" too.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use colibri_runtime::{AtomicScalar, BufferSlot, Ring, Sample};
+use colibri_runtime::{AtomicScalar, BufferSlot, Ring, RingBusy, RingEnd, RingEndHold, Sample};
 
 /// `clap.PRODUCER`: the holder pushes.
 pub const PRODUCER: i64 = 1;
@@ -46,11 +52,12 @@ fn end_name(end: i64) -> &'static str {
     }
 }
 
-/// What the host does with a slot whatever its element type: the audio thread's latch and the
-/// main thread's collect.
+/// What the link does with a slot whatever its element type: the main thread's collect, and the
+/// latch of a link that no activation holds (a `test_link`; a running plugin's slots are latched
+/// through the core's `Activation::latch_slots`).
 pub trait ErasedSlot: Send + Sync {
-    /// The audio side: takes the newest published buffer. A busy side (another thread inside)
-    /// is not an error here: the next block latches.
+    /// The audio side, for a link with no activation: takes the newest published buffer. Busy
+    /// (an activation holds the side) is not an error here, it does nothing.
     fn latch(&self);
     /// The main side: frees what the audio side gave back.
     fn collect(&self);
@@ -89,6 +96,8 @@ struct RingEntry {
     capacity: usize,
     main: Option<i64>,
     audio: Option<i64>,
+    /// `Ring::hold_end` of the ring, whatever its element type.
+    hold: Box<dyn Fn(RingEnd) -> Result<RingEndHold, RingBusy>>,
 }
 
 struct SlotEntry {
@@ -134,23 +143,71 @@ impl Channels {
         self.in_make.set(true);
     }
 
+    /// Ends the processor's constructor and checks what it took. A failed check forgets the
+    /// processor's claims ([`Channels::abort_make`]), so that the main side can ask for its ends.
     pub(crate) fn end_make(&self) -> Result<(), String> {
         self.in_make.set(false);
+        let checked = self.check_ends();
+        if checked.is_err() {
+            self.abort_make();
+        }
+        checked
+    }
+
+    fn check_ends(&self) -> Result<(), String> {
         for (name, e) in self.rings.borrow().iter() {
             if e.audio.is_some() && e.main.is_none() {
                 return Err(format!(
-                    "the ring `{name}` is used by the processor only: ask for its other end with `link.ring_*` in `on_main`"
+                    "the ring `{name}` is used by the processor only: ask for its other end with `link.producer_*` or `link.consumer_*` in `on_main`"
                 ));
             }
         }
         for (name, e) in self.slots.borrow().iter() {
             if e.audio && !e.main {
                 return Err(format!(
-                    "the buffer slot `{name}` is used by the processor only: ask for it in `on_main` too, to publish into it"
+                    "the buffer slot `{name}` is used by the processor only: ask for it with `link.slot_writer_*` in `on_main` too, to publish into it"
                 ));
             }
         }
         Ok(())
+    }
+
+    /// The processor that asked for these ends will not be activated (its constructor failed, or
+    /// a check did): forgets every claim of the audio side, ends the constructor's window.
+    pub(crate) fn abort_make(&self) {
+        self.in_make.set(false);
+        for e in self.rings.borrow_mut().values_mut() {
+            e.audio = None;
+        }
+        for (_, e) in self.slots.borrow_mut().iter_mut() {
+            e.audio = false;
+        }
+    }
+
+    /// Holds the processor's end of every ring it took, for the life of the guards (the host
+    /// keeps them until the audio thread has stopped): the checked use of that end from any copy
+    /// of the ring outside the graph fails "busy". The main side's end is not held: it is the
+    /// main thread's.
+    pub(crate) fn hold_audio_ends(&self) -> Result<Vec<RingEndHold>, String> {
+        let mut holds = Vec::new();
+        for (name, e) in self.rings.borrow().iter() {
+            let Some(end) = e.audio else { continue };
+            let which = if end == PRODUCER {
+                RingEnd::Producer
+            } else {
+                RingEnd::Consumer
+            };
+            match (e.hold)(which) {
+                Ok(h) => holds.push(h),
+                Err(_) => {
+                    return Err(format!(
+                        "the {} end of the ring `{name}` cannot be held for the processor: it is held or in use already",
+                        end_name(end)
+                    ));
+                }
+            }
+        }
+        Ok(holds)
     }
 
     pub(crate) fn audio_slots(&self) -> Vec<Arc<dyn ErasedSlot>> {
@@ -212,9 +269,11 @@ impl Channels {
                 fail(format!("ring `{name}`: the capacity {capacity} is no size"));
             };
             let ring = Ring::<T>::new(cap).unwrap_or_else(|e| fail(format!("ring `{name}`: {e}")));
+            let for_hold = ring.clone();
             rings.insert(
                 name.to_string(),
                 RingEntry {
+                    hold: Box::new(move |end| for_hold.hold_end(end)),
                     ring: Box::new(ring),
                     kind: kind.clone(),
                     capacity: cap,
@@ -429,6 +488,38 @@ mod tests {
         c.main_ring::<bool>("main_only", 2, PRODUCER);
         c.begin_make();
         assert_eq!(c.end_make(), Ok(()));
+    }
+
+    #[test]
+    fn a_failed_end_make_forgets_the_processors_claims() {
+        let c = Channels::default();
+        c.begin_make();
+        c.ring::<bool>("lonely", 2, CONSUMER);
+        assert!(c.end_make().is_err());
+        // the main side can ask for either end of it now, and a later make starts clean
+        c.main_ring::<bool>("lonely", 2, CONSUMER);
+        c.abort_make();
+        c.main_ring::<bool>("lonely", 2, CONSUMER);
+        assert!(c.hold_audio_ends().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_processors_ends_are_held_and_the_main_ends_are_not() {
+        let c = Channels::default();
+        let tx = c.main_ring::<f64>("q", 4, PRODUCER);
+        c.begin_make();
+        let rx = c.ring::<f64>("q", 4, CONSUMER);
+        assert_eq!(c.end_make(), Ok(()));
+        let holds = c.hold_audio_ends().expect("free");
+        assert_eq!(holds.len(), 1);
+        assert_eq!(tx.try_push(1.5), Ok(true), "the main side's end works");
+        assert!(
+            rx.try_pop().is_err(),
+            "a copy of the processor's end is busy"
+        );
+        assert!(c.hold_audio_ends().is_err(), "held already");
+        drop(holds);
+        assert_eq!(rx.try_pop(), Ok(Some(1.5)));
     }
 
     #[test]

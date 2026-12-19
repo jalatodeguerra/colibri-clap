@@ -93,6 +93,7 @@ jobs:
       - run: colibri test examples/probe
       - run: colibri test examples/synth
       - run: colibri test examples/wavetable
+      - run: colibri test examples/stash
       # The host crate with the allocation audit (the feature that counts the allocations of the
       # audio thread), which the tests below do not turn on.
       - run: cargo test -p colibri-clap-host --features alloc-audit

@@ -206,6 +206,8 @@ impl TimerState {
         };
         match self.registered {
             Some((_, have)) if have == ms => TimerPlan::Nothing,
+            // the host refused this period already: the timer it has stays
+            Some(_) if self.refused == Some(ms) => TimerPlan::Nothing,
             Some((id, _)) => TimerPlan::Replace(id, ms),
             None if self.refused == Some(ms) => TimerPlan::Nothing,
             None => TimerPlan::Register(ms),
@@ -249,10 +251,14 @@ impl Main<'_> {
         };
         let wanted = self.program.borrow().timer_ms();
         let plan = self.timer.borrow().plan(wanted);
+        // The period of the timer a replacement takes down, to put it back if the host refuses
+        // the new one: the plugin keeps the timer it had.
+        let mut had = None;
         let ms = match plan {
             TimerPlan::Nothing => return,
             TimerPlan::Register(ms) => ms,
             TimerPlan::Replace(old, ms) => {
+                had = self.timer.borrow().registered.map(|(_, p)| p);
                 let _ = timer.unregister_timer(&self.host, old);
                 self.timer.borrow_mut().registered = None;
                 ms
@@ -262,9 +268,19 @@ impl Main<'_> {
             Ok(id) => self.timer.borrow_mut().registered = Some((id, ms)),
             Err(e) => {
                 self.timer.borrow_mut().refused = Some(ms);
+                let kept = had.and_then(|old_ms| {
+                    let id = timer.register_timer(&self.host, old_ms).ok()?;
+                    self.timer.borrow_mut().registered = Some((id, old_ms));
+                    Some(old_ms)
+                });
+                let what = match (kept, had) {
+                    (Some(old_ms), _) => format!("the timer of {old_ms} ms stays"),
+                    (None, Some(_)) => "the old timer could not be registered again either".into(),
+                    (None, None) => "the plugin's tick will not run".into(),
+                };
                 self.log(
                     LogSeverity::Warning,
-                    &format!("no timer of {ms} ms ({e}): the plugin's tick will not run"),
+                    &format!("no timer of {ms} ms ({e}): {what}"),
                 );
             }
         }
@@ -692,6 +708,16 @@ impl<'a, S: ObjectSource> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Pro
             output: events.output,
             table: &self.shared.table,
         };
+        // The only place a buffer slot is latched (design 8.4): once per host block, before the
+        // compiled code of any of its parts, never inside it. The activation latches every slot
+        // of the graph, the ones the processor made itself included (it holds their audio sides,
+        // so no other copy of a handle can). A slot another thread is on is skipped: the next
+        // block latches.
+        if !self.inst.is_faulted()
+            && let Some(a) = &self.activation
+        {
+            a.latch_slots();
+        }
         let result = self.inst.process_block(&block, &mut side);
         let status = self.finish(result);
         if let Some(out) = outs.first_mut() {
@@ -960,6 +986,13 @@ mod tests {
             TimerPlan::Register(20),
             "another period is a new ask"
         );
+        // a refused replacement leaves the old timer registered and is not tried again
+        let kept = TimerState {
+            registered: Some((TimerId(7), 100)),
+            refused: Some(20),
+        };
+        assert_eq!(kept.plan(Some(20)), TimerPlan::Nothing);
+        assert_eq!(kept.plan(Some(50)), TimerPlan::Replace(TimerId(7), 50));
     }
 
     #[test]

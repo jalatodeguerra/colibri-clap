@@ -1,0 +1,130 @@
+// A plugin that reproduces the hole the activation closes: `make` keeps a copy of the processor's
+// buffer slot and of the processor's end of a ring in module values, so that main-thread code
+// (`tick`) can reach them. The processor reads the slot and pops the ring in `process`, with no
+// per-call check, so a `latch` or a `pop` from the main thread would free the buffer it reads or
+// tear an element. While the processor is active the core holds the audio side of the slot and
+// the host holds the processor's end of the ring: the first three ticks try, in turn,
+// `latch()` and `current()` on the stashed slot and `try_pop_or` on the stashed ring end, and
+// each must fail "in use" (the tick fails and the host logs it; the audio goes on). Before it
+// tries, every tick publishes a table (all samples 0.25) and sends its number, which the
+// processor plays: the left channel is the table, the right one `0.01 * tick`.
+import clap
+
+const TABLE_LEN = 64
+const RING_CAP = 16
+const DRAIN = 16
+
+// the copies `make` leaves outside the processor
+let mut STASH_SLOTS: List[BufferSlot[f32]] = []
+let mut STASH_RINGS: List[Ring[float]] = []
+
+// ---- main thread ----
+class StashPlugin {
+    table: clap.SlotWriterF32? = none
+    ticks_tx: clap.ProducerFloat? = none
+    ticks: int = 0
+}
+
+impl clap.Plugin for StashPlugin {
+    fn descriptor(self) -> clap.Descriptor {
+        return clap.Descriptor {
+            id: "dev.colibri.stash",
+            name: "Colibri Stash",
+            vendor: "colibri-clap",
+            description: "Keeps copies of the processor's slot and ring end, and fails to use them",
+            features: ["audio-effect", "stereo", "utility"],
+        }
+    }
+
+    fn params(self) -> List[clap.ParamInfo] => []
+
+    fn on_main(self, link: clap.Link) {
+        self.table = some(link.slot_writer_f32("table"))
+        self.ticks_tx = some(link.producer_float("ticks", RING_CAP))
+        link.start_timer(20)
+    }
+
+    fn tick(self) {
+        self.ticks += 1
+        let t: List[f32] = []
+        for i in 0..TABLE_LEN {
+            t.push(f32(0.25))
+        }
+        self.table.expect("on_main ran").publish(t).expect("publish")
+        self.ticks_tx.expect("on_main ran").try_push_from(float(self.ticks))
+        // what the hole allowed: the main thread on the processor's own handles
+        if self.ticks == 1 {
+            let s = STASH_SLOTS[STASH_SLOTS.len() - 1]
+            s.latch()
+        } else if self.ticks == 2 {
+            let s = STASH_SLOTS[STASH_SLOTS.len() - 1]
+            let n = s.current().len()
+            assert(n < 0, "the stashed slot was read from the main thread: {n}")
+        } else if self.ticks == 3 {
+            let r = STASH_RINGS[STASH_RINGS.len() - 1]
+            let v = r.try_pop_or(-1.0)
+            assert(v < -2.0, "the stashed ring end popped from the main thread: {v}")
+        }
+    }
+}
+
+// ---- audio thread ----
+class StashProc {
+    table: BufferSlot[f32]
+    ticks_rx: Ring[float]
+    tick: float = 0.0
+}
+
+fn new_stash(cfg: clap.ActivateConfig, link: clap.Link) -> clap.Processor {
+    let table = link.slot_f32("table")
+    let rx = link.ring_float("ticks", RING_CAP, clap.CONSUMER)
+    STASH_SLOTS.push(table)
+    STASH_RINGS.push(rx)
+    return StashProc { table: table, ticks_rx: rx }
+}
+
+impl clap.Processor for StashProc {
+    @realtime
+    fn process(self, io: clap.AudioIO, ev: clap.Events) -> int {
+        for k in 0..DRAIN {
+            let v = self.ticks_rx.try_pop_or(-1.0)
+            if v >= 0.0 {
+                self.tick = v
+            }
+        }
+        let t = self.table.current()
+        let len = t.len()
+        let l = io.output(0)
+        let r = io.output(1)
+        let side = f32(self.tick * 0.01)
+        for i in 0..io.frames() {
+            if len > 0 {
+                l[i] = t[i % len]
+            } else {
+                l[i] = f32(0.0)
+            }
+            r[i] = side
+        }
+        return clap.CONTINUE
+    }
+}
+
+fn main() {
+    clap.export(StashPlugin {}, new_stash)
+}
+
+// ---- tests ----
+
+test "outside an activation the stashed copies work: the interpreter holds nothing" {
+    let plugin = StashPlugin {}
+    let link = clap.test_link(0)
+    plugin.on_main(link)
+    let proc = clap.test_make(link, new_stash, clap.test_config(48000.0)).expect("make")
+    let io = clap.test_io(8, 2, 2)
+    let ev = clap.test_events()
+    plugin.tick()                                          // tick 1 latches the stash: allowed, nothing holds it
+    clap.test_latch(link)
+    proc.process(io, ev)
+    assert(io.test_output(0, 3) > 0.249 && io.test_output(0, 3) < 0.251, "the table")
+    assert(io.test_output(1, 3) > 0.0099 && io.test_output(1, 3) < 0.0101, "0.01 * tick")
+}

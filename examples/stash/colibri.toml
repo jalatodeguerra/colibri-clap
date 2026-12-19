@@ -1,0 +1,5 @@
+[package]
+name = "stash"
+
+[dependencies]
+clap = { path = "../../packages/clap" }

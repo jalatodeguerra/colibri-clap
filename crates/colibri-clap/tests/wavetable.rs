@@ -178,14 +178,19 @@ fn a_main_thread_that_publishes_and_sends_while_the_audio_runs_never_breaks_the_
     const CHUNKS: usize = 24;
     const BLOCKS: usize = CHUNK * CHUNKS;
     let mut ticks = 0usize;
+    // the ticks that began while the chunk's blocks were still being run: the ones that overlap
+    // the audio thread's latches and pops
+    let mut overlapped = 0usize;
     let r = run_with_main(&mut inst, BLOCKS, &|_| vec![], true, &mut |inst, gate| {
         tick(inst, timer); // a first table before the first block
         ticks += 1;
         for c in 1..=CHUNKS {
             gate.allow(c * CHUNK);
             loop {
+                let in_flight = gate.done() < c * CHUNK;
                 tick(inst, timer);
                 ticks += 1;
+                overlapped += usize::from(in_flight);
                 if gate.done() >= c * CHUNK {
                     break;
                 }
@@ -193,6 +198,10 @@ fn a_main_thread_that_publishes_and_sends_while_the_audio_runs_never_breaks_the_
         }
     });
     assert!(ticks > CHUNKS, "{ticks} ticks");
+    assert!(
+        overlapped > 0,
+        "no tick ran while audio blocks were in flight: the test did not race anything ({ticks} ticks)"
+    );
     let mut last = 0.0f32;
     let mut last_r = 0.0f32;
     let mut tables = std::collections::BTreeSet::new();

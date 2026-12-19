@@ -127,6 +127,10 @@ pub const READONLY = 8
 
 // `Events.kind(i)`
 pub const NOTE_ON = 1
+// A `NOTE_OFF` may carry key -1 (every note of its channel) and channel -1 (every channel): a
+// host's "all notes off", or a note ended by its id alone (the note id is not carried yet, so
+// such an off releases every voice). Do not index an array by `ev.key(i)` or `ev.channel(i)`
+// of a `NOTE_OFF` before checking for -1: the index faults.
 pub const NOTE_OFF = 2
 pub const PARAM = 3
 pub const CC = 4
@@ -269,9 +273,8 @@ pub fn host_save(p: ParamReader) -> Bytes => current().plugin.save(p)
 
 pub fn host_load(data: Bytes, w: ParamWriter) -> Result[()] => current().plugin.load(data, w)
 
-/// Builds the processor for an activation and leaves it for the host layer (`native.hand_over`:
-/// Rust cannot call a function that returns an interface value, so the value goes through the
-/// Vm's host state).
+/// Builds the processor for an activation: the host layer takes it as a `Value` (`Vm::get_fn`
+/// accepts a function that returns an interface).
 pub fn host_make(
     sample_rate: float,
     min_frames: int,
@@ -279,7 +282,7 @@ pub fn host_make(
     in_channels: int,
     out_channels: int,
     link: Link,
-) {
+) -> Processor {
     let cfg = ActivateConfig {
         sample_rate: sample_rate,
         min_frames: min_frames,
@@ -287,7 +290,7 @@ pub fn host_make(
         in_channels: in_channels,
         out_channels: out_channels,
     }
-    native.hand_over(current().make(cfg, link))
+    return current().make(cfg, link)
 }
 
 // ---- for tests (`colibri test`, the interpreter) ----

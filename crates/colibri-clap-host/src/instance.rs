@@ -6,7 +6,6 @@
 //! is `repr(C)` with the block as its first field, and the pointer that is handed to compiled
 //! code is the pointer to the whole instance, cast. Nothing here allocates after construction.
 
-use colibri_clap_native::channels::ErasedSlot;
 use colibri_clap_native::transport as tf;
 use colibri_rt_abi::rt::{RtTableBuf, guard};
 use colibri_rt_abi::{
@@ -84,8 +83,6 @@ pub struct Instance {
     /// `Plugin.split_blocks_at_params`: the shortest part a cut at a parameter event leaves; 0 is
     /// the option off.
     pub(crate) min_chunk: u32,
-    /// The buffer slots the processor reads: latched once before each host block.
-    pub(crate) latch: Vec<std::sync::Arc<dyn ErasedSlot>>,
 
     pub(crate) rt: RtTableBuf,
     /// A copy of the activation's const table (`io.consts` points here).
@@ -139,7 +136,6 @@ impl Instance {
             window_times: Vec::with_capacity(EVENT_CAP + 1),
             window_param: Vec::with_capacity(EVENT_CAP + 1),
             min_chunk,
-            latch: Vec::new(),
             rt,
             consts,
             faulted: false,
@@ -147,12 +143,6 @@ impl Instance {
         });
         inst.wire();
         inst
-    }
-
-    /// The slots to latch before each host block (the buffer slots of the link that the
-    /// processor asked for).
-    pub fn set_latch(&mut self, slots: Vec<std::sync::Arc<dyn ErasedSlot>>) {
-        self.latch = slots;
     }
 
     /// Points the block at the instance's own arrays. Called once, after the boxing.
