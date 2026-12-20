@@ -34,7 +34,7 @@ pub use clack_plugin;
 pub use entry::{BINDINGS_MARKER, ClapEntry, LoadedPack};
 pub use plugin::{ColibriPlugin, ObjectSource};
 
-pub const EXPECTED_IOBLOCK_ABI: u32 = 7;
+pub const EXPECTED_IOBLOCK_ABI: u32 = 8;
 
 #[cfg(test)]
 mod tests {
