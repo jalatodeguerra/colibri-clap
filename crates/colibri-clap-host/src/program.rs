@@ -431,7 +431,7 @@ fn build_instance(
     let (process, process_budget) = code(process_entry)?;
     let reset = reset_entry.map(code).transpose()?;
     let mut table = RtTableBuilder::new();
-    table.with_math().with_buffers();
+    table.with_math().with_buffers().with_strings();
     table
         .with_object_shims(view, &|n| shim_of(n))
         .map_err(|e| format!("the table of runtime functions: {e}"))?;
@@ -546,6 +546,7 @@ mod tests {
             literals: &[],
             plan: &[],
             shims: &encode_shim_table(&[]).unwrap(),
+            slots: [0; colibri_rt_abi::object::SLOT_MASK_WORDS],
         })
         .unwrap()
         .0

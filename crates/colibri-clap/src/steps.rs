@@ -385,6 +385,7 @@ mod tests {
             literals: &[],
             plan: &[],
             shims: &shims,
+            slots: [0; colibri_rt_abi::object::SLOT_MASK_WORDS],
         })
         .unwrap()
         .0
